@@ -125,8 +125,10 @@ def generate(ffmpeg: str, video_path: str, out_dir: Path, *, duration_s: Any = N
     """make the sheets into ``out_dir`` and return their paths: b-frames
     skipped first, keyframes only on failure, exactly like the original."""
     tonemap = bool(hdr and _can_tonemap(ffmpeg, cancel=cancel))
-    # paused time doesn't count; a 3 hour 4k film on a slow box still finishes
-    timeout = max(1800.0, (duration_s or 3600) * 1.5)
+    # paused time doesn't count; a 3 hour 4k film on a slow box still
+    # finishes — but the allowance is capped at 6 hours, so a huge
+    # (yet in-bounds) duration can't license a multi-day ffmpeg run
+    timeout = max(1800.0, min((duration_s or 3600) * 1.5, 21600.0))
     res = None
     for skip in ("bidir", "nokey"):
         check_cancelled(cancel)
@@ -204,6 +206,22 @@ def run_thumbnails(job: dict[str, Any], source: str, client: Any,
     cols = _int_param(params, "cols", COLS, 1, 50)
     rows = _int_param(params, "rows", ROWS, 1, 50)
     interval_s = _int_param(params, "interval_s", INTERVAL_S, 1, 120)
+    # the per-parameter bounds above are not enough on their own: the
+    # products are the bomb (1920 wide × 50 cols is a 96,000 px sheet,
+    # 50 × 50 is 2,500 tiles of it, a 2-day duration at a 1 s interval
+    # is 172,800 pictures), so the joint sizes are bounded too. the
+    # real server's sheets are 3200 px wide, 100 tiles, and a 4-hour
+    # video at its 10 s interval is 1,440 pictures — nowhere near here
+    if width * cols > 6400:
+        raise ThumbsError(
+            f"thumbnails width * cols must be at most 6400, got {width} * {cols}")
+    if cols * rows > 400:
+        raise ThumbsError(
+            f"thumbnails cols * rows must be at most 400, got {cols} * {rows}")
+    if duration_s is not None and duration_s / interval_s > 20000:
+        raise ThumbsError(
+            f"thumbnails duration_s / interval_s must be at most 20000, "
+            f"got {duration_s} / {interval_s}")
     ffmpeg = ffmpeg_path() or "ffmpeg"
     tmp = Path(tempfile.mkdtemp(prefix="processync-thumbs-"))
     try:

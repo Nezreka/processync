@@ -520,6 +520,56 @@ def test_thumbnails_boundary_params_are_accepted(monkeypatch):
     assert result["thumbnails"]["duration_s"] == 172800.0
 
 
+@pytest.mark.parametrize("bad", [
+    # each set is inside every per-parameter bound; only the joint
+    # product is past its cap, and just past it
+    {"width": 641, "cols": 10},                     # sheet width 6410 > 6400 px
+    {"width": 320, "cols": 20, "rows": 21},         # 420 tiles > 400 (width product is exactly 6400)
+    {"duration_s": 20001, "interval_s": 1},         # 20001 pictures > 20000
+])
+def test_thumbnails_joint_params_are_bounded_before_any_work(monkeypatch, bad):
+    called = []
+    monkeypatch.setattr(thumbs_runner, "generate", lambda *a, **k: called.append(1) or [])
+    job = {"job_id": "job-thumbs", "params": {"duration_s": 20.0, **bad}}
+    with pytest.raises(thumbs_runner.ThumbsError):
+        thumbs_runner.run_thumbnails(job, "proxy://source", object())
+    assert called == []          # refused before a sheet was attempted
+
+
+def test_thumbnails_legitimate_server_params_are_accepted(monkeypatch):
+    monkeypatch.setattr(thumbs_runner, "generate", lambda *a, **k: [])
+    job = {"job_id": "job-thumbs",
+           "params": {"duration_s": 14400.0, "width": 320, "cols": 10, "rows": 10,
+                      "interval_s": 10}}
+    result = thumbs_runner.run_thumbnails(job, "proxy://source", object())
+    assert result["thumbnails"]["sheets"] == []
+    assert result["thumbnails"]["duration_s"] == 14400.0
+
+
+@pytest.mark.parametrize("duration_s,expected", [
+    (100, 1800.0),          # the floor still applies to short jobs
+    (3600, 5400.0),         # duration * 1.5, under the ceiling
+    (172800, 21600.0),      # the 6-hour ceiling, not 3 days
+])
+def test_thumbnails_generate_timeout_is_capped(monkeypatch, tmp_path, duration_s, expected):
+    seen = {}
+
+    class _Res:
+        returncode = 0
+        stderr = b""
+
+    def fake_run(cmd, timeout=None):
+        seen["timeout"] = timeout
+        Path(cmd[-1]).with_name("0.jpg").write_bytes(b"sheet")
+        return _Res()
+
+    monkeypatch.setattr(thumbs_runner._tracker, "run", fake_run)
+    sheets = thumbs_runner.generate("ffmpeg", "proxy://source", tmp_path,
+                                    duration_s=duration_s)
+    assert seen["timeout"] == expected
+    assert sheets == [tmp_path / "0.jpg"]
+
+
 def test_ebur128_summary_parsing_uses_the_final_block():
     parsed = loudness_runner._parse_ebur128(_SUMMARY)
     assert parsed["integrated_lufs"] == pytest.approx(-14.3)

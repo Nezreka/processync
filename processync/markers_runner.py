@@ -337,9 +337,12 @@ def recap_print(ffmpeg: str, source: str, algo: str, fpcalc: Optional[str],
     """the whole soundtrack's fingerprint, for recaps. no envelope.
 
     the decode is streamed in blocks (``_pcm_blocks``, the server's
-    own shape), so peak memory is a block and a fingerprint segment
-    however long the soundtrack runs; the fingerprint math — and so
-    the fingerprint — is the whole-file path's, value for value."""
+    own shape), so the pcm held is a block and a fingerprint segment
+    however long the soundtrack runs; ``_from_blocks`` still
+    accumulates a per-frame energies list (about 8 MB per hour of
+    audio), so peak memory is the blocks and the segment plus that
+    list. the fingerprint math — and so the fingerprint — is the
+    whole-file path's, value for value."""
     if algo == "chromaprint":
         return _recap_chromaprint(ffmpeg, source, fpcalc, cancel=cancel)
     stats: Dict[str, int] = {}
