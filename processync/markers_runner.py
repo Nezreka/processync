@@ -477,10 +477,12 @@ def run_markers(job: dict[str, Any], source: str) -> dict[str, Any]:
 
     the window math is service.analyze's: head = 0..min(duration,
     head_window + 150s), tail = the last min(420s, 25%), body = the
-    whole file, only when the job asks for recaps. the job doc carries
-    no movie/episode flag, so the credits scan uses the episode shape
-    (its span and thresholds), as service.analyze does for episodes."""
+    whole file, only when the job asks for recaps. the job's
+    ``is_movie`` param (absent is an episode, as on the server) drives
+    the credits scan the way service.analyze's ``ctx.is_movie`` does:
+    its span and the flag handed to ``find_credits``."""
     params = job.get("params") or {}
+    is_movie = bool(params.get("is_movie"))
     algo = str(params.get("algo") or "soulsync")
     if algo not in ("chromaprint", "soulsync"):
         raise MarkersError(f"unknown fingerprint algorithm: {algo!r}")
@@ -504,10 +506,10 @@ def run_markers(job: dict[str, Any], source: str) -> dict[str, Any]:
     if recaps:
         prints["body"] = recap_print(ffmpeg, source, algo, fpcalc)
     visual = None
-    span = min(420.0, duration * 0.4)
+    span = min(900.0 if is_movie else 420.0, duration * 0.4)
     if span > 0:
         frames = scan(ffmpeg, source, duration - span, span + 5, keyframes_only=True)
-        visual = find_credits(frames, duration, False)
+        visual = find_credits(frames, duration, is_movie)
         if visual:
             try:
                 near = float(visual["start"])

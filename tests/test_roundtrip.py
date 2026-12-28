@@ -398,6 +398,52 @@ def test_loudness_silence_is_rejected(tmp_path):
         loudness_runner.measure_loudness(str(silent))
 
 
+def _run_markers_capturing_visual(monkeypatch, params):
+    """run_markers with the ffmpeg seams stubbed: a 2000 s file, no
+    prints, no frames — what is left observable is the credits scan's
+    window (the scan call) and the flag find_credits is handed."""
+    scans = []
+    credits_flags = []
+    monkeypatch.setattr(markers_runner, "ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(markers_runner, "probe_duration", lambda ffprobe, source: 2000.0)
+    monkeypatch.setattr(markers_runner, "decode", lambda *args, **kwargs: object())
+    monkeypatch.setattr(markers_runner, "fingerprint", lambda *args, **kwargs: None)
+
+    def fake_scan(ffmpeg, source, start, length, keyframes_only=True, timeout=900):
+        scans.append((start, length, keyframes_only))
+        return []
+
+    def fake_find_credits(frames, duration, is_movie):
+        credits_flags.append(is_movie)
+        return None
+
+    monkeypatch.setattr(markers_runner, "scan", fake_scan)
+    monkeypatch.setattr(markers_runner, "find_credits", fake_find_credits)
+    result = markers_runner.run_markers({"params": params}, "proxy://source")
+    return scans, credits_flags, result
+
+
+def test_markers_movie_job_uses_the_movie_span_and_flag(monkeypatch):
+    scans, credits_flags, result = _run_markers_capturing_visual(
+        monkeypatch, {"algo": "soulsync", "recaps": False, "is_movie": True})
+    # a movie's credits scan spans min(900s, 2000 * 0.4) = 800s
+    assert scans == [(1200.0, 805.0, True)]
+    assert credits_flags == [True]
+    assert result["markers"]["duration"] == 2000.0
+    assert result["markers"]["visual"] is None
+
+
+def test_markers_episode_default_uses_the_episode_span_and_flag(monkeypatch):
+    # no is_movie in the params: the episode shape, exactly as before
+    scans, credits_flags, result = _run_markers_capturing_visual(
+        monkeypatch, {"algo": "soulsync", "recaps": False})
+    # an episode's credits scan spans min(420s, 2000 * 0.4) = 420s
+    assert scans == [(1580.0, 425.0, True)]
+    assert credits_flags == [False]
+    assert result["markers"]["duration"] == 2000.0
+    assert result["markers"]["visual"] is None
+
+
 @pytest.mark.skipif(shutil.which("fpcalc"), reason="fpcalc is installed here")
 @needs_ffmpeg
 def test_markers_chromaprint_without_fpcalc_fails_fast(tmp_path):
