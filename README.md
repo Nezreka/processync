@@ -57,8 +57,8 @@ processync pair --server http://192.168.1.10:8008
 ```
 
 The worker prints a short code and its fingerprint. On the server, go
-to **Settings → Workers**, enter the code, check the fingerprint
-matches, and approve. Then, when you're ready, flip that worker's
+to **Settings → Workers**, find the worker in the pending list, check
+the fingerprint matches, and approve it. Then, when you're ready, flip that worker's
 toggle on — until then it heartbeats slowly and claims nothing.
 
 In Docker, pair once against the data volume:
