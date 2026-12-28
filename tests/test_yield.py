@@ -32,6 +32,9 @@ def song(tmp_path):
 
 
 def test_kill_current_yields_and_recovers(song):
+    # a cold child, so the kill lands while it is still starting its song
+    # (a warm child can finish a plain sine faster than the sleep below)
+    isolated.shutdown()
     box: dict = {}
 
     def work():
@@ -43,7 +46,7 @@ def test_kill_current_yields_and_recovers(song):
 
     thread = threading.Thread(target=work)
     thread.start()
-    time.sleep(2.0)
+    time.sleep(1.0)
     analysis_runner.kill_current()
     thread.join(timeout=30)
     assert not thread.is_alive()
