@@ -32,13 +32,13 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-from processync import WORKER_VERSION, analysis_runner
+from processync import WORKER_VERSION, analysis_runner, loudness_runner, markers_runner, thumbs_runner
 from processync.client import ClientError, ServerClient
 from processync.governor import LocalGovernor
 
 logger = logging.getLogger("processync.runner")
 
-JOB_TYPES = ["analysis"]
+JOB_TYPES = ["analysis", "loudness", "markers", "thumbnails"]
 
 # job inputs land in the system temp dir under this prefix; it is what
 # the startup sweep recognises as ours
@@ -96,6 +96,7 @@ def capabilities() -> dict[str, Any]:
         pass
     ffmpeg = shutil.which("ffmpeg")
     caps["ffmpeg"] = ffmpeg is not None
+    caps["fpcalc"] = shutil.which("fpcalc") is not None
     return caps
 
 
@@ -225,22 +226,18 @@ class Runner:
             return
         job_id = str(raw_id)
         self.state.set("working", f"job {job_id}", current_job=job_id)
-        tmp: Optional[Path] = None
         try:
-            suffix = Path(urlsplit(str(job["input"]["url"])).path).suffix or ".audio"
-            with tempfile.NamedTemporaryFile(prefix=TEMP_PREFIX, suffix=suffix,
-                                             delete=False) as fh:
-                tmp = Path(fh.name)
-            lease = float(job.get("lease_seconds") or 600)
-            self.client.download_input(
-                job, tmp,
-                on_heartbeat=lambda: self.client.job_heartbeat(job_id),
-                heartbeat_every=max(10.0, lease / 3.0),
-                deadline_seconds=max(30.0, lease * 0.75))
-            outcome, payload = self._analyze_with_governor(job, tmp)
+            # a doc with no type is an analysis job (the original shape);
+            # a type we don't know is refused cleanly, before any input
+            # is pulled or any tool is started
+            job_type = str(job.get("type") or "analysis")
+            if job_type not in JOB_TYPES:
+                self._report_fail(job_id, f"unknown job type: {job_type!r}")
+                self.state.bump("failed")
+                return
+            outcome, payload = self._execute(job, job_type)
             if outcome == "done":
-                result, blob = payload
-                if self._deliver_result(job_id, result, blob):
+                if self._deliver(job_id, payload):
                     self.state.bump("completed")
                 else:
                     self._report_fail(job_id, "the result couldn't be delivered")
@@ -260,9 +257,69 @@ class Runner:
             self._report_fail(job_id, f"the job couldn't be carried out: {exc}")
             self.state.bump("failed")
         finally:
-            if tmp is not None:
-                tmp.unlink(missing_ok=True)     # workers hold nothing
             self.state.set("idle", "", current_job=None)
+
+    def _execute(self, job: dict[str, Any], job_type: str) -> tuple[str, Any]:
+        """dispatch one job to its handler, under the lease-renewal +
+        governor-yield machinery every handler shares. returns the
+        wrapper's (outcome, payload): on "done" the payload is a
+        delivery — ("analysis", result, blob) for an analysis job,
+        ("payload", result dict) for the rest.
+
+        analysis and loudness pull the whole input to a temp file
+        (audio is small, and both handlers read a local file); markers
+        and thumbnails stream it through the loopback input proxy
+        instead, so a film is never held on this machine."""
+        job_id = str(job["job_id"])
+        if job_type in ("analysis", "loudness"):
+            suffix = Path(urlsplit(str(job["input"]["url"])).path).suffix or ".audio"
+            with tempfile.NamedTemporaryFile(prefix=TEMP_PREFIX, suffix=suffix,
+                                             delete=False) as fh:
+                tmp = Path(fh.name)
+            try:
+                lease = float(job.get("lease_seconds") or 600)
+                self.client.download_input(
+                    job, tmp,
+                    on_heartbeat=lambda: self.client.job_heartbeat(job_id),
+                    heartbeat_every=max(10.0, lease / 3.0),
+                    deadline_seconds=max(30.0, lease * 0.75))
+                if job_type == "analysis":
+                    def work() -> Any:
+                        result, blob = analysis_runner.analyze_file(str(tmp))
+                        return "analysis", result, blob
+                    return self._run_with_governor(job, work, analysis_runner.kill_current)
+                return self._run_with_governor(
+                    job, lambda: ("payload", loudness_runner.run_loudness(job, str(tmp))),
+                    loudness_runner.kill_current)
+            finally:
+                tmp.unlink(missing_ok=True)     # workers hold nothing
+        if job_type == "markers":
+            def work_markers() -> Any:
+                with self.client.input_proxy(job) as source:
+                    return "payload", markers_runner.run_markers(job, source)
+            return self._run_with_governor(job, work_markers, markers_runner.kill_current)
+
+        def work_thumbs() -> Any:
+            with self.client.input_proxy(job) as source:
+                return "payload", thumbs_runner.run_thumbnails(job, source, self.client)
+        return self._run_with_governor(job, work_thumbs, thumbs_runner.kill_current)
+
+    def _deliver(self, job_id: str, delivery: Any) -> bool:
+        kind = delivery[0]
+        if kind == "analysis":
+            _, result, blob = delivery
+            return self._deliver_result(job_id, result, blob)
+        _, payload = delivery
+        for attempt in range(RESULT_ATTEMPTS):
+            try:
+                self.client.post_result_payload(job_id, payload)
+                return True
+            except ClientError as exc:
+                logger.warning("delivering job %s failed (attempt %d of %d): %s",
+                               job_id, attempt + 1, RESULT_ATTEMPTS, exc)
+                if attempt + 1 < RESULT_ATTEMPTS:
+                    self._sleep(2.0 * (attempt + 1))
+        return False
 
     def _deliver_result(self, job_id: str, result: Any, blob: bytes) -> bool:
         """post the result, retrying with backoff (§10). True when the
@@ -294,18 +351,28 @@ class Runner:
                            job_id, exc)
 
     def _analyze_with_governor(self, job: dict[str, Any], path: Path) -> tuple[str, Any]:
-        """run the analysis in a thread; the calling thread renews the
-        lease and watches for a yield. returns ("done", (result, blob)),
-        ("yielded", why) or ("failed", error)."""
+        """the analysis through the shared wrapper (kept for its name)."""
+        def work() -> Any:
+            result, blob = analysis_runner.analyze_file(str(path))
+            return result, blob
+        return self._run_with_governor(job, work, analysis_runner.kill_current)
+
+    def _run_with_governor(self, job: dict[str, Any], work_fn: Any, kill_fn: Any) -> tuple[str, Any]:
+        """run ``work_fn`` in a thread; the calling thread renews the
+        lease and watches for a yield, ending the handler's subprocess
+        (``kill_fn``) when the governor takes the machine back. returns
+        ("done", work_fn's value), ("yielded", why) or ("failed", error).
+        every handler wraps in this — the lease and the yield are the
+        worker's contract, whatever the job type."""
         box: dict[str, Any] = {}
 
         def work() -> None:
             try:
-                box["value"] = analysis_runner.analyze_file(str(path))
+                box["value"] = work_fn()
             except Exception as exc:  # noqa: BLE001 - reported as the job's failure
                 box["error"] = exc
 
-        thread = threading.Thread(target=work, name="processync-analysis", daemon=True)
+        thread = threading.Thread(target=work, name="processync-job", daemon=True)
         thread.start()
         lease = float(job.get("lease_seconds") or 600)
         renew_every = max(10.0, lease / 3.0)
@@ -324,7 +391,7 @@ class Runner:
                 give_up, why = self.governor.should_yield()
                 if give_up:
                     yielded = why
-                    analysis_runner.kill_current()
+                    kill_fn()
                     thread.join(timeout=15.0)
                     break
         if yielded is not None:
