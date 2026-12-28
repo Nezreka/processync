@@ -1,0 +1,23 @@
+# Processync worker via compose.
+#
+# pair first, once (same volume, so the identity survives):
+#   docker compose run --rm processync pair
+# with PROCESSYNC_SERVER set below. then:
+#   docker compose up -d
+services:
+  processync:
+    build: .
+    image: processync
+    container_name: processync
+    restart: unless-stopped
+    environment:
+      PROCESSYNC_SERVER: "http://192.168.1.10:8008"  # your SoulSync server
+      # PROCESSYNC_IDLE_MINUTES: "10"
+      # PROCESSYNC_ALLOW_ON_BATTERY: "false"
+    volumes:
+      - processync-data:/data
+    ports:
+      - "127.0.0.1:8799:8799"  # the local status page, loopback only
+
+volumes:
+  processync-data:

@@ -1,0 +1,136 @@
+# Processync
+
+A companion worker for [SoulSync](https://github.com/Nezreka/SoulSync).
+
+A household running SoulSync usually has other computers sitting idle —
+a kid's PC after bedtime, a laptop on the charger. Processync runs on
+those machines. It pairs to your SoulSync server once, and whenever its
+machine is idle it takes heavy background work off the server's hands:
+**song analysis** today (BPM, key, waveform, mix points and the sonic
+fingerprint), more job types as they land.
+
+The server stays the only brain. A worker claims one job at a time,
+pulls the bytes it needs from the server, does the math, and hands the
+answers back for the server to check and store. Workers **hold
+nothing**: no library paths, no database, no media files left behind —
+a job's temp file is deleted the moment the job ends, however it ends.
+
+A worker is a good guest on its own machine:
+
+- heavy work starts only after the machine has sat untouched
+  (10 minutes by default) with a quiet CPU;
+- any keyboard/mouse activity while a job runs **yields the job**
+  within seconds — it goes back on the server's pile;
+- no heavy work on battery by default;
+- the machine's owner can pause it (an hour, a day, until resumed)
+  from the command line or the local status page, and the owner's
+  settings outrank the server's.
+
+## Install
+
+Processync needs Python 3.11+ and `ffmpeg` on the PATH.
+
+### Any OS (Windows, macOS, Linux)
+
+```sh
+pip install .            # from a checkout of this repo
+# or, once published: pip install processync
+```
+
+On Windows, install Python from python.org and ffmpeg from
+ffmpeg.org (or `winget install ffmpeg`), then the same command.
+On macOS: `brew install ffmpeg`, then the same command.
+
+### Docker (the primary channel)
+
+```sh
+docker build -t processync .
+```
+
+## Pair
+
+Pairing gives the worker an identity at your server. It does **not**
+switch the worker on.
+
+```sh
+processync pair --server http://192.168.1.10:8008
+```
+
+The worker prints a short code and its fingerprint. On the server, go
+to **Settings → Workers**, enter the code, check the fingerprint
+matches, and approve. Then, when you're ready, flip that worker's
+toggle on — until then it heartbeats slowly and claims nothing.
+
+In Docker, pair once against the data volume:
+
+```sh
+docker run --rm -it -v processync-data:/data \
+    -e PROCESSYNC_SERVER=http://192.168.1.10:8008 processync pair
+```
+
+## Run
+
+```sh
+processync run
+```
+
+or with compose (edit `PROCESSYNC_SERVER` in `docker-compose.yml`
+first, and pair as shown there):
+
+```sh
+docker compose up -d
+```
+
+While it runs, the status page is at **http://127.0.0.1:8799** —
+current state, the job in flight, counts, and the pause buttons.
+
+## Day-to-day commands
+
+```sh
+processync status            # identity, server, pairing and pause state
+processync pause             # pause for an hour
+processync pause --hours 24  # pause for a day
+processync pause --indefinite
+processync resume
+```
+
+## Configuration
+
+State lives in `~/.processync` (or `$PROCESSYNC_HOME`): the worker's
+key (mode 0600 — back it up if you care about keeping the pairing),
+`config.json`, and the pause file. Settings in `config.json`, each
+also settable by env var:
+
+| Setting | Env | Default | Meaning |
+|---|---|---|---|
+| `server_url` | `PROCESSYNC_SERVER` | — | set by pairing |
+| `idle_minutes` | `PROCESSYNC_IDLE_MINUTES` | 10 | untouched this long before heavy work |
+| `cpu_max_percent` | `PROCESSYNC_CPU_MAX_PERCENT` | 35 | busier than this, no new heavy work |
+| `allow_on_battery` | `PROCESSYNC_ALLOW_ON_BATTERY` | false | heavy work on battery |
+| `status_port` | `PROCESSYNC_STATUS_PORT` | 8799 | the status page port (127.0.0.1) |
+| — | `PROCESSYNC_ANALYSIS_MEMORY_MB` | 2048 | the analysis child's memory cap (0 = off) |
+| — | `PROCESSYNC_FFMPEG` | — | path to ffmpeg, when not on the PATH |
+
+## How it works
+
+The worker signs every request with its own Ed25519 key, using the
+same canonical request string SoulSync itself uses
+(`processync/identity.py`). The server can revoke a worker with one
+click; a revoked worker's signatures verify against nothing.
+
+Song analysis is SoulSync's own code, mirrored into
+`processync/analysis/` from the SoulSync repo — see
+`processync/analysis/PROVENANCE.md` for the source commit and the
+refresh rule. It runs in a child process over a line protocol, so a
+crash, a hang, or a yield costs one song, never the worker.
+
+## Development
+
+```sh
+~/games-test-venv/bin/python -m pytest   # or any venv with the deps
+ruff check .
+python -m compileall processync
+```
+
+The test suite runs against a stub server implementing the wire
+protocol — no SoulSync needed.

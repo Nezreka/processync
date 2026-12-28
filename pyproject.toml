@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "processync"
+version = "0.1.0"
+description = "Processync — a companion worker for SoulSync: idle home machines take heavy background jobs (song analysis first) off the server's hands."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "cryptography>=41",
+    "numpy>=1.26",
+    "librosa>=0.10",
+    "soundfile>=0.12",
+    "psutil>=5.9",
+]
+
+[project.scripts]
+processync = "processync.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["processync*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+# the mirrored analysis files are SoulSync's, refreshed from SoulSync
+# (processync/analysis/PROVENANCE.md); they are parse-checked with
+# py_compile but not restyled to this repo's lint.
+extend-exclude = [
+    "processync/analysis/features.py",
+    "processync/analysis/isolated.py",
+    "processync/analysis/acceleration.py",
+    "processync/analysis/kernel_cache.py",
+    "processync/analysis/without_compiler.py",
+    "processync/analysis/child_processes.py",
+    "processync/analysis/memory_return.py",
+    "processync/analysis/memory_guard.py",
+    "processync/analysis/sample_read.py",
+]
