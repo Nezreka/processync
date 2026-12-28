@@ -341,15 +341,42 @@ class ServerClient:
 
     def fetch_range(self, job: dict[str, Any], start: int, end: Optional[int] = None) -> bytes:
         """the job input's bytes [start, end] (inclusive; to the end when
-        ``end`` is None), via one signed ranged GET."""
+        ``end`` is None), via one signed ranged GET.
+
+        a server that ignores the Range header answers 200 with the
+        whole file — handing those bytes back as if they were the
+        requested span would corrupt anything built on them, so the
+        answer is only accepted as a 206 whose Content-Range matches
+        the request and whose length is exactly the span it describes
+        (for a closed range, exactly the requested span)."""
         range_header = f"bytes={start}-" if end is None else f"bytes={start}-{end}"
-        status, _, body = self.open_input_stream(job, range_header=range_header)
+        status, headers, body = self.open_input_stream(job, range_header=range_header)
         try:
             data = body.read()
         finally:
             body.close()
-        if status not in (200, 206):
-            raise ClientError(f"the ranged fetch was refused (status {status})", status=status)
+        if status != 206:
+            raise ClientError(
+                f"the ranged fetch wasn't honoured (status {status}, not 206)",
+                status=status)
+        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", (headers.get("Content-Range") or "").strip())
+        if match is None:
+            raise ClientError("the ranged fetch came back without a usable Content-Range")
+        got_start, got_end = int(match.group(1)), int(match.group(2))
+        total = None if match.group(3) == "*" else int(match.group(3))
+        if got_start != start or got_end < got_start:
+            raise ClientError(
+                f"the ranged fetch's Content-Range ({got_start}-{got_end}) "
+                f"doesn't cover the requested span (from {start})")
+        if end is not None and (got_end != end or len(data) != end - start + 1):
+            raise ClientError(
+                f"the ranged fetch returned {len(data)} bytes for the requested "
+                f"span {start}-{end}")
+        if end is None and (len(data) != got_end - got_start + 1
+                            or (total is not None and got_end != total - 1)):
+            raise ClientError(
+                f"the ranged fetch returned {len(data)} bytes for the span "
+                f"{got_start}-{got_end} it described")
         return data
 
     @contextmanager
@@ -383,6 +410,17 @@ class ServerClient:
                         job, range_header=self.headers.get("Range"),
                         method="GET" if send_body else "HEAD")
                 except ClientError:
+                    self.send_response(502)
+                    self.end_headers()
+                    return
+                if self.headers.get("Range") and (
+                        status != 206 or not headers.get("Content-Range")):
+                    # a ranged request the server didn't honour: the
+                    # body behind this status is the whole file from
+                    # offset 0, and serving it would hand ffmpeg the
+                    # wrong bytes as if they were the span it asked
+                    # for. an honest 502 beats silent corruption.
+                    body.close()
                     self.send_response(502)
                     self.end_headers()
                     return

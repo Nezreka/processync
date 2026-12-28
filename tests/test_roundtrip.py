@@ -18,6 +18,7 @@ import struct
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,7 +30,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from processync import cli, config as config_mod, loudness_runner, markers_runner
 from processync.analysis import isolated
-from processync.client import ServerClient
+from processync.client import ClientError, ServerClient
 from processync.governor import LocalGovernor
 from processync.identity import b64url_decode, canonical_request_string, load_or_create_identity
 from processync.runner import JOB_TYPES, Runner, WorkerState, capabilities
@@ -68,6 +69,9 @@ class Stub:
         self.fails: dict = {}
         self.files: dict = {}
         self.invalid_results: list = []
+        # a broken/hostile server variant: answers a Range request with
+        # a plain 200 and the whole file, ranges ignored
+        self.ignore_ranges: bool = False
 
     def verify(self, handler, body: bytes) -> bool:
         try:
@@ -167,7 +171,7 @@ class Stub:
                         return self._json(403, {"error": "bad signature"})
                     data = stub.media if stub.media else stub.wav
                     range_header = self.headers.get("Range")
-                    if range_header and range_header.startswith("bytes="):
+                    if range_header and not stub.ignore_ranges and range_header.startswith("bytes="):
                         spec = range_header[6:].split(",", 1)[0]
                         start_s, _, end_s = spec.partition("-")
                         start = int(start_s) if start_s else 0
@@ -429,6 +433,31 @@ def test_proxy_range_and_plain_get(stub, tmp_path):
         bad = url.rsplit("/", 2)[0] + "/nope/input"
         with pytest.raises(Exception):  # noqa: B017, PT011 - any refusal status
             urllib.request.urlopen(bad, timeout=10)
+
+
+def test_range_ignoring_server_is_refused_on_both_paths(stub, tmp_path):
+    """a server that answers a Range request with 200 + the whole file
+    must not have those bytes handed back as the requested span:
+    fetch_range raises, and the proxy answers ffmpeg 502 instead of
+    silently serving the whole-file body for a ranged request."""
+    stub.ignore_ranges = True
+    media = bytes(range(256)) * 64
+    job = {"job_id": "job-range",
+           "input": {"url": "/api/workers/jobs/job-range/input", "size_bytes": len(media)}}
+    stub.media = media
+    _, client = _runner(stub, tmp_path)
+    with pytest.raises(ClientError, match="206"):
+        client.fetch_range(job, 100, 199)
+    with pytest.raises(ClientError, match="206"):
+        client.fetch_range(job, 1000)
+    with client.input_proxy(job) as url:
+        req = urllib.request.Request(url, headers={"Range": "bytes=10-19"})
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(req, timeout=10)
+        assert excinfo.value.code == 502
+        # a plain (unranged) GET through the same proxy still works
+        with urllib.request.urlopen(url, timeout=10) as res:
+            assert res.read() == media
 
 
 def test_capabilities_report_fpcalc_and_all_job_types():
