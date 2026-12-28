@@ -402,6 +402,9 @@ class ServerClient:
         (every forwarded request goes through open_input_stream's
         origin check)."""
         client = self
+        # ffmpeg takes a stream that breaks off for the end of the film and
+        # exits happy. whatever was made of one that did is worth nothing
+        broken: list[str] = []
         token = secrets.token_urlsafe(32)
         suffix = Path(urlsplit(str(job["input"]["url"])).path).suffix or ""
         route = f"/{token}/input{suffix}"
@@ -419,10 +422,19 @@ class ServerClient:
                     status, headers, body = client.open_input_stream(
                         job, range_header=self.headers.get("Range"),
                         method="GET" if send_body else "HEAD")
-                except ClientError:
+                except ClientError as exc:
+                    broken.append(str(exc))
                     self.send_response(502)
                     self.end_headers()
                     return
+                if self.headers.get("Range") and status == 416:
+                    # asked for what's past the end: an answer, not a fault
+                    body.close()
+                    self.send_response(416)
+                    self.end_headers()
+                    return
+                if status >= 400:
+                    broken.append(f"the server answered {status}")
                 if self.headers.get("Range") and (
                         status != 206 or not headers.get("Content-Range")):
                     # a ranged request the server didn't honour: the
@@ -431,9 +443,11 @@ class ServerClient:
                     # wrong bytes as if they were the span it asked
                     # for. an honest 502 beats silent corruption.
                     body.close()
+                    broken.append(f"a range wasn't honoured (status {status})")
                     self.send_response(502)
                     self.end_headers()
                     return
+                promised, sent = headers.get("Content-Length"), 0
                 try:
                     self.send_response(status)
                     for key in ("Content-Length", "Content-Range", "Accept-Ranges", "Content-Type"):
@@ -443,11 +457,20 @@ class ServerClient:
                     if send_body:
                         read_chunk = getattr(body, "read1", body.read)
                         while True:
-                            chunk = read_chunk(1024 * 256)
+                            try:
+                                chunk = read_chunk(1024 * 256)
+                            except (OSError, http.client.HTTPException) as exc:
+                                broken.append(f"it stopped after {sent} bytes: {exc}")
+                                self.close_connection = True
+                                break
                             if not chunk:
+                                if promised is not None and sent < int(promised):
+                                    broken.append(f"it stopped after {sent} of {promised} bytes")
+                                    self.close_connection = True
                                 break
                             self.wfile.write(chunk)
-                except (BrokenPipeError, ConnectionResetError):
+                            sent += len(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass            # the tool stopped reading; the job goes on
                 finally:
                     body.close()
@@ -463,7 +486,14 @@ class ServerClient:
                                   daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_address[1]}{route}"
+            try:
+                yield f"http://127.0.0.1:{server.server_address[1]}{route}"
+            except Exception as exc:
+                if broken:
+                    raise ClientError(f"the job's input broke off: {broken[0]}") from exc
+                raise
+            if broken:
+                raise ClientError(f"the job's input broke off: {broken[0]}")
         finally:
             server.shutdown()
             server.server_close()

@@ -23,6 +23,7 @@ import urllib.request
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import pytest
@@ -33,7 +34,7 @@ from processync.analysis import isolated
 from processync.client import ClientError, ServerClient
 from processync.governor import LocalGovernor
 from processync.identity import b64url_decode, canonical_request_string, load_or_create_identity
-from processync.runner import JOB_TYPES, Runner, WorkerState, capabilities
+from processync.runner import JOB_TYPES, Runner, WorkerState, _decoders, capabilities
 
 isolated.NEEDS_MB = 64
 
@@ -72,6 +73,9 @@ class Stub:
         # a broken/hostile server variant: answers a Range request with
         # a plain 200 and the whole file, ranges ignored
         self.ignore_ranges: bool = False
+        # a server that goes away mid-film: it promises the whole input
+        # and hangs up after this many bytes of any answer
+        self.hang_up_after: Optional[int] = None
 
     def verify(self, handler, body: bytes) -> bool:
         try:
@@ -184,14 +188,18 @@ class Stub:
                         self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
                         self.send_header("Content-Length", str(len(chunk)))
                         self.end_headers()
-                        return self.wfile.write(chunk)
+                        return self._send(chunk)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
-                    return self.wfile.write(data)
+                    return self._send(data)
                 return self._json(404, {"error": "no such route"})
+
+            def _send(self, data: bytes) -> None:
+                self.close_connection = stub.hang_up_after is not None
+                self.wfile.write(data[:stub.hang_up_after])
 
         return Handler
 
@@ -254,6 +262,16 @@ def _make_mp4(path: Path, seconds: int = 20) -> bytes:
          "-f", "lavfi", "-i", f"testsrc=duration={seconds}:size=320x240:rate=10",
          "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
          "-shortest", "-c:v", "mpeg4", "-c:a", "aac", str(path)],
+        check=True, capture_output=True, timeout=120)
+    return path.read_bytes()
+
+
+def _make_mpegts(path: Path, seconds: int) -> bytes:
+    """no index at the end, so half of it plays like a shorter film"""
+    subprocess.run(
+        [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", f"testsrc=duration={seconds}:size=320x240:rate=10",
+         "-c:v", "mpeg2video", "-f", "mpegts", str(path)],
         check=True, capture_output=True, timeout=120)
     return path.read_bytes()
 
@@ -450,7 +468,8 @@ def test_range_ignoring_server_is_refused_on_both_paths(stub, tmp_path):
         client.fetch_range(job, 100, 199)
     with pytest.raises(ClientError, match="206"):
         client.fetch_range(job, 1000)
-    with client.input_proxy(job) as url:
+    # whatever a tool made of it is no result either
+    with pytest.raises(ClientError, match="broke off"), client.input_proxy(job) as url:
         req = urllib.request.Request(url, headers={"Range": "bytes=10-19"})
         with pytest.raises(urllib.error.HTTPError) as excinfo:
             urllib.request.urlopen(req, timeout=10)
@@ -458,6 +477,53 @@ def test_range_ignoring_server_is_refused_on_both_paths(stub, tmp_path):
         # a plain (unranged) GET through the same proxy still works
         with urllib.request.urlopen(url, timeout=10) as res:
             assert res.read() == media
+
+
+@needs_ffmpeg
+def test_a_film_that_breaks_off_makes_no_pictures(stub, tmp_path):
+    """the server restarts halfway: ffmpeg calls that the end of the film, exits
+    happy and leaves sheets with black tiles"""
+    film = _make_mpegts(tmp_path / "film.ts", seconds=60)
+    _queue(stub, "job-cut", "thumbnails", film, {"media_file_id": 7},
+           {"duration_s": 60.0, "hdr": False, "width": 320, "cols": 10, "rows": 10, "interval_s": 10})
+    stub.hang_up_after = len(film) // 2
+    runner, _ = _runner(stub, tmp_path)
+    assert runner.run_once() is True
+    assert "job-cut" not in stub.results
+    # the server reads these words: not the film's fault, not the worker's
+    assert stub.fails["job-cut"]["error"].startswith("the worker's channel failed: the job's input broke off")
+
+
+def test_a_tool_that_reads_only_a_part_is_no_broken_input(stub, tmp_path):
+    media = bytes(range(256)) * 40000
+    job = {"job_id": "job-part",
+           "input": {"url": "/api/workers/jobs/job-part/input", "size_bytes": len(media)}}
+    stub.media = media
+    _, client = _runner(stub, tmp_path)
+    with client.input_proxy(job) as url:
+        with urllib.request.urlopen(url, timeout=10) as res:
+            assert res.read(1000) == media[:1000]
+
+
+def test_the_films_an_ffmpeg_can_read():
+    """fedora's: h.264 through a library, h.265 only on chips it hasn't got"""
+    listing = """Decoders:
+ V..... = Video
+ ------
+ V..... libdav1d             dav1d AV1 decoder by VideoLAN (codec av1)
+ V..... libopenh264          OpenH264 H.264 (codec h264)
+ V..... hevc_cuvid           Nvidia CUVID HEVC decoder (codec hevc)
+ V....D hevc_qsv             HEVC video (Intel Quick Sync Video acceleration) (codec hevc)
+ VFS..D vp9                  Google VP9
+ A....D aac                  AAC (Advanced Audio Coding)
+"""
+    assert _decoders(listing) == {"av1", "h264", "vp9"}
+
+
+@needs_ffmpeg
+def test_capabilities_say_which_films_it_reads():
+    codecs = capabilities()["video_codecs"]
+    assert codecs["mpeg4"] is True and set(codecs.values()) <= {True, False}
 
 
 def test_capabilities_report_fpcalc_and_all_job_types():

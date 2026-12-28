@@ -56,6 +56,11 @@ A worker is a good guest on its own machine:
 Processync needs Python 3.11+ and `ffmpeg` on the PATH. `fpcalc`
 (chromaprint) is optional — see the markers note under Job types.
 
+Fedora's own ffmpeg can't read H.265 films. A worker with one is only
+given the films it can read; for all of them, install the full ffmpeg
+from [RPM Fusion](https://rpmfusion.org/Howto/Multimedia):
+`sudo dnf swap ffmpeg-free ffmpeg --allowerasing`.
+
 ### Any OS (Windows, macOS, Linux)
 
 ```sh

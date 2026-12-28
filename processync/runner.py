@@ -23,8 +23,10 @@ from __future__ import annotations
 import base64
 import logging
 import platform
+import re
 import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -96,6 +98,48 @@ def sweep_stale_temps(temp_dir: Optional[Path] = None, *,
     return removed
 
 
+# the formats films come in. an ffmpeg can lack any of them: fedora's own is
+# built without h.265
+FILM_CODECS = ("h264", "hevc", "av1", "vp9", "vp8", "mpeg4", "mpeg2video", "vc1")
+_codecs: dict[str, dict[str, bool]] = {}
+
+
+def video_codecs(ffmpeg: str) -> dict[str, bool]:
+    """which of them this ffmpeg can decode, asked once. empty when it
+    wouldn't say: the server then hands out anything, and finds out"""
+    if ffmpeg not in _codecs:
+        try:
+            out = subprocess.run([ffmpeg, "-hide_banner", "-decoders"], capture_output=True,  # noqa: S603
+                                 timeout=20, stdin=subprocess.DEVNULL).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        can = _decoders(out)
+        if not can:
+            return {}
+        _codecs[ffmpeg] = {name: name in can for name in FILM_CODECS}
+        missing = [name for name, has in _codecs[ffmpeg].items() if not has]
+        if missing:
+            logger.warning("this ffmpeg can't read %s, so films in those formats stay with the "
+                           "others. a full ffmpeg build can (see the readme)", ", ".join(missing))
+    return _codecs[ffmpeg]
+
+
+def _decoders(listing: str) -> set[str]:
+    """the codecs `ffmpeg -decoders` can do in software. hevc_cuvid and its like
+    are listed on machines that have no such chip"""
+    found = set()
+    for line in listing.splitlines():
+        words = line.split()
+        if len(words) < 2 or not words[0].startswith("V") or words[1] == "=":
+            continue
+        codec = re.search(r"\(codec (\w+)\)", line)
+        if codec is None:
+            found.add(words[1])
+        elif words[1].startswith("lib"):
+            found.add(codec.group(1))
+    return found
+
+
 def capabilities() -> dict[str, Any]:
     caps: dict[str, Any] = {
         "hostname": socket.gethostname(),
@@ -111,6 +155,8 @@ def capabilities() -> dict[str, Any]:
         pass
     ffmpeg = shutil.which("ffmpeg")
     caps["ffmpeg"] = ffmpeg is not None
+    if ffmpeg:
+        caps["video_codecs"] = video_codecs(ffmpeg)
     caps["fpcalc"] = shutil.which("fpcalc") is not None
     return caps
 
@@ -260,6 +306,8 @@ class Runner:
             elif outcome == "yielded":
                 self._report_fail(job_id, "yielded")
                 self.state.bump("yielded")
+            elif isinstance(payload, ClientError):
+                raise payload  # on the way there or back: not the file's fault
             else:
                 self._report_fail(job_id, str(payload))
                 self.state.bump("failed")
