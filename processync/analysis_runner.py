@@ -38,7 +38,18 @@ def analyze_file(path: str) -> tuple[dict[str, Any], bytes]:
 
 def kill_current() -> None:
     """end the analysis child, wherever it is in its song. safe to call
-    when nothing is running."""
+    when nothing is running.
+
+    the child is ended through its own kill(): that marks it stopped
+    here, so the waiting analyze() raises AnalysisFailed instead of
+    reading the death as a crash and retrying the song — a yield is not
+    a crash. (isolated.shutdown() is not used: it waits for the shared
+    child's lock, which the in-flight analyze() holds until its song
+    ends.)"""
     from processync.analysis import isolated
 
-    isolated.shutdown()
+    child = isolated._CHILD
+    if child is not None and child.alive():
+        child.kill()
+    else:
+        isolated.shutdown()
