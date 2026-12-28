@@ -285,6 +285,28 @@ def test_startup_sweep_removes_only_stale_worker_temps(tmp_path):
     assert fresh.exists() and foreign.exists()
 
 
+def test_startup_sweep_removes_stale_thumbnails_directories(tmp_path):
+    # a thumbnails job killed mid-run strands its whole temp directory
+    # (mkdtemp, sheets inside); the sweep must take the stale directory
+    # and leave a fresh one — a younger directory may belong to a
+    # worker starting alongside us
+    old = time.time() - 3600
+    stale_dir = tmp_path / "processync-thumbs-deadrun"
+    stale_dir.mkdir()
+    (stale_dir / "0.jpg").write_bytes(b"a sheet")
+    os.utime(stale_dir, (old, old))
+    fresh_dir = tmp_path / "processync-thumbs-starting"
+    fresh_dir.mkdir()
+    (fresh_dir / "0.jpg").write_bytes(b"in flight")
+    foreign_dir = tmp_path / "processync-not-thumbs"
+    foreign_dir.mkdir()
+    os.utime(foreign_dir, (old, old))
+    assert sweep_stale_temps(tmp_path) == 1
+    assert not stale_dir.exists()
+    assert (fresh_dir / "0.jpg").exists()
+    assert foreign_dir.exists()          # only the thumbs shape is ours to take
+
+
 # ── MINOR 5: the pause file is written atomically ───────────────────────
 
 def test_pause_writes_are_never_torn(tmp_path):

@@ -57,13 +57,23 @@ RESULT_ATTEMPTS = 3
 CHECK_AGAIN_S = 3600.0
 
 
+# a thumbnails job's sheets live in a temp *directory* under this
+# prefix (thumbs_runner's mkdtemp) until its finally removes it — a
+# kill mid-job strands the whole directory, sheets and all
+THUMBS_TEMP_PREFIX = "processync-thumbs-"
+
+
 def sweep_stale_temps(temp_dir: Optional[Path] = None, *,
                       now: Optional[float] = None) -> int:
     """delete job temp files left in the temp dir by earlier runs.
 
     run_job's finally deletes its own temp file on every ordinary exit;
     this is for the exits that never reach a finally — the process was
-    killed, the machine lost power. returns how many were removed."""
+    killed, the machine lost power. thumbnails temp directories are
+    swept on the same terms (same prefix family, same age threshold):
+    they are directories, so a files-only sweep walked past them and
+    a crashed run's sheets leaked for good. returns how many entries
+    (files + directories) were removed."""
     directory = Path(temp_dir) if temp_dir is not None else Path(tempfile.gettempdir())
     moment = time.time() if now is None else now
     removed = 0
@@ -73,8 +83,13 @@ def sweep_stale_temps(temp_dir: Optional[Path] = None, *,
         return 0
     for entry in entries:
         try:
-            if entry.is_file() and moment - entry.stat().st_mtime >= STALE_TEMP_MIN_AGE_S:
+            if moment - entry.stat().st_mtime < STALE_TEMP_MIN_AGE_S:
+                continue
+            if entry.is_file():
                 entry.unlink()
+                removed += 1
+            elif entry.is_dir() and entry.name.startswith(THUMBS_TEMP_PREFIX):
+                shutil.rmtree(entry)
                 removed += 1
         except OSError:  # somebody else's cleanup, a race, a locked file
             pass
