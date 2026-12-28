@@ -41,6 +41,11 @@ from processync.identity import WorkerIdentity
 # on, however slowly it is still trickling in
 DEFAULT_DOWNLOAD_DEADLINE_S = 600.0
 
+# the size leash for a job that promises no size at all: generous (no
+# honest job input comes near it), but a bad server can't fill the
+# disk inside the download deadline just by never ending the stream
+MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024
+
 
 class ClientError(RuntimeError):
     """the server said no, or couldn't be reached. ``status`` is the HTTP
@@ -199,8 +204,9 @@ class ServerClient:
         req = Request(full, headers=headers, method="GET")
         raw_expected = job["input"].get("size_bytes")
         expected = int(raw_expected) if raw_expected is not None else None
-        # promised size plus tolerance; past this the stream is lying
-        cap = None if expected is None else expected + max(65536, expected // 100)
+        # promised size plus tolerance; past this the stream is lying.
+        # no promised size still gets a leash: the hard cap above
+        cap = MAX_DOWNLOAD_BYTES if expected is None else expected + max(65536, expected // 100)
         deadline = time.monotonic() + (deadline_seconds
                                        if deadline_seconds is not None
                                        else DEFAULT_DOWNLOAD_DEADLINE_S)
@@ -218,10 +224,14 @@ class ServerClient:
                     if not chunk:
                         break
                     written += len(chunk)
-                    if cap is not None and written > cap:
+                    if written > cap:
+                        if expected is not None:
+                            raise ClientError(
+                                f"the job's input ran past its promised size "
+                                f"({written} bytes against {expected} promised)")
                         raise ClientError(
-                            f"the job's input ran past its promised size "
-                            f"({written} bytes against {expected} promised)")
+                            f"the job's input ran past the worker's hard cap "
+                            f"({written} bytes against a {cap}-byte cap, no size promised)")
                     fh.write(chunk)
                     now = time.monotonic()
                     if now > deadline:

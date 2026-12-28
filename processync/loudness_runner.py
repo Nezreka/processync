@@ -150,6 +150,14 @@ def run_loudness(job: dict[str, Any], path: str,
     is one tracked ffmpeg (kill_current ends it); the flag is checked
     before it starts."""
     check_cancelled(cancel)
+    # echo the job's analyzer version, don't hardcode one: the server
+    # asked for a specific analyzer and reads the version back to know
+    # what produced the numbers
+    raw_version = (job.get("params") or {}).get("analyzer_version", 1)
+    try:
+        version = int(raw_version)
+    except (TypeError, ValueError):
+        raise LoudnessError(f"bad analyzer_version: {raw_version!r}") from None
     try:
         parsed = measure_loudness(path)
     except (RuntimeError, FileNotFoundError) as exc:
@@ -157,5 +165,5 @@ def run_loudness(job: dict[str, Any], path: str,
     return {"loudness": {
         "integrated_lufs": parsed["integrated_lufs"],
         "true_peak_db": parsed["true_peak_db"],
-        "analyzer_version": 1,
+        "analyzer_version": version,
     }}

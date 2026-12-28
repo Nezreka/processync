@@ -28,7 +28,7 @@ import numpy as np
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from processync import cli, config as config_mod, loudness_runner, markers_runner
+from processync import cli, config as config_mod, loudness_runner, markers_runner, thumbs_runner
 from processync.analysis import isolated
 from processync.client import ClientError, ServerClient
 from processync.governor import LocalGovernor
@@ -484,6 +484,40 @@ _SUMMARY = """[Parsed_ebur128_0 @ 0x1] t: 0.5  I: -70.0 LUFS  Peak: -40.0 dBFS
   True peak:
     Peak:        -0.4 dBFS
 """
+
+
+def test_loudness_echoes_the_jobs_analyzer_version(monkeypatch):
+    monkeypatch.setattr(loudness_runner, "measure_loudness",
+                        lambda path: {"integrated_lufs": -14.0, "true_peak_db": -1.0})
+    job = {"job_id": "j", "params": {"analyzer_version": 7}}
+    assert loudness_runner.run_loudness(job, "x")["loudness"]["analyzer_version"] == 7
+    job = {"job_id": "j", "params": {}}
+    assert loudness_runner.run_loudness(job, "x")["loudness"]["analyzer_version"] == 1
+
+
+@pytest.mark.parametrize("bad", [
+    {"width": 63}, {"width": 1921}, {"width": "wide"}, {"width": True},
+    {"cols": 0}, {"cols": 51}, {"rows": 0}, {"rows": 51},
+    {"interval_s": 0}, {"interval_s": 121},
+    {"duration_s": 0}, {"duration_s": -5.0}, {"duration_s": 172801},
+    {"duration_s": float("inf")}, {"duration_s": float("nan")}, {"duration_s": "long"},
+])
+def test_thumbnails_params_are_bounded_before_any_work(monkeypatch, bad):
+    called = []
+    monkeypatch.setattr(thumbs_runner, "generate", lambda *a, **k: called.append(1) or [])
+    job = {"job_id": "job-thumbs", "params": {"duration_s": 20.0, **bad}}
+    with pytest.raises(thumbs_runner.ThumbsError):
+        thumbs_runner.run_thumbnails(job, "proxy://source", object())
+    assert called == []          # refused before a sheet was attempted
+
+
+def test_thumbnails_boundary_params_are_accepted(monkeypatch):
+    monkeypatch.setattr(thumbs_runner, "generate", lambda *a, **k: [])
+    job = {"job_id": "job-thumbs",
+           "params": {"duration_s": 172800, "width": 64, "cols": 1, "rows": 50, "interval_s": 120}}
+    result = thumbs_runner.run_thumbnails(job, "proxy://source", object())
+    assert result["thumbnails"]["sheets"] == []
+    assert result["thumbnails"]["duration_s"] == 172800.0
 
 
 def test_ebur128_summary_parsing_uses_the_final_block():

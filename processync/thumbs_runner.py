@@ -20,6 +20,7 @@ governor yields the job.
 from __future__ import annotations
 
 import hashlib
+import math
 import shutil
 import tempfile
 import threading
@@ -145,6 +146,42 @@ def generate(ffmpeg: str, video_path: str, out_dir: Path, *, duration_s: Any = N
 
 # ── the handler ─────────────────────────────────────────────────────────
 
+def _int_param(params: Dict[str, Any], name: str, default: int, lo: int, hi: int) -> int:
+    """one bounded integer job param. the real server pins these
+    (320/10/10/10), but a job doc is server output and server output
+    can be wrong or hostile: an unbounded width/cols/rows/interval is
+    a disk-and-cpu bomb built to order, so anything outside the sane
+    envelope fails the job before any work happens."""
+    raw = params.get(name)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+        raise ThumbsError(f"thumbnails {name} must be an integer, got {raw!r}")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ThumbsError(f"thumbnails {name} must be an integer, got {raw!r}") from None
+    if not lo <= value <= hi:
+        raise ThumbsError(f"thumbnails {name} must be between {lo} and {hi}, got {value}")
+    return value
+
+
+def _duration_param(params: Dict[str, Any]) -> Optional[float]:
+    raw = params.get("duration_s")
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ThumbsError(f"thumbnails duration_s must be a number, got {raw!r}")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ThumbsError(f"thumbnails duration_s must be a number, got {raw!r}") from None
+    if not math.isfinite(value) or not 0.0 < value <= 172800.0:
+        raise ThumbsError(
+            f"thumbnails duration_s must be finite and within (0, 172800], got {value}")
+    return value
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
@@ -160,18 +197,24 @@ def run_thumbnails(job: dict[str, Any], source: str, client: Any,
     total_bytes, duration_s}}``. the temp dir is removed either way."""
     params = job.get("params") or {}
     job_id = str(job["job_id"])
-    duration_s = params.get("duration_s")
+    # every param is validated before a temp dir is made or a tool is
+    # started (see _int_param): refuse the job, don't improvise
+    duration_s = _duration_param(params)
+    width = _int_param(params, "width", WIDTH, 64, 1920)
+    cols = _int_param(params, "cols", COLS, 1, 50)
+    rows = _int_param(params, "rows", ROWS, 1, 50)
+    interval_s = _int_param(params, "interval_s", INTERVAL_S, 1, 120)
     ffmpeg = ffmpeg_path() or "ffmpeg"
     tmp = Path(tempfile.mkdtemp(prefix="processync-thumbs-"))
     try:
         sheets = generate(
             ffmpeg, source, tmp,
-            duration_s=float(duration_s) if duration_s else None,
+            duration_s=duration_s,
             hdr=bool(params.get("hdr")),
-            width=int(params.get("width") or WIDTH),
-            cols=int(params.get("cols") or COLS),
-            rows=int(params.get("rows") or ROWS),
-            interval_s=int(params.get("interval_s") or INTERVAL_S),
+            width=width,
+            cols=cols,
+            rows=rows,
+            interval_s=interval_s,
             cancel=cancel)
         manifest = []
         total = 0

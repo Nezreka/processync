@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from processync import cli, config as config_mod
+from processync import cli, client as client_mod, config as config_mod
 from processync.client import ClientError, ServerClient
 from processync.identity import load_or_create_identity
 from processync.runner import Runner, WorkerState, sweep_stale_temps
@@ -161,6 +161,27 @@ def test_download_stops_at_the_promised_size(stub, tmp_path):
     # the cap is 1000 + 65536 tolerance, and the overshoot chunk that
     # trips it is never written
     assert dest.stat().st_size <= 1000 + 65536
+
+
+def test_download_without_a_promised_size_still_has_a_hard_cap(stub, tmp_path, monkeypatch):
+    monkeypatch.setattr(client_mod, "MAX_DOWNLOAD_BYTES", 100_000)
+
+    def flood(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Length", str(5 * 1024 * 1024))
+        handler.end_headers()
+        try:
+            for _ in range(80):
+                handler.wfile.write(b"x" * 65536)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+    stub.routes[("GET", "/api/workers/jobs/j1/input")] = flood
+    client = _client(tmp_path, stub.url)
+    dest = tmp_path / "out.bin"
+    job = {"job_id": "j1", "input": {"url": "/api/workers/jobs/j1/input"}}   # no size_bytes
+    with pytest.raises(ClientError, match="hard cap"):
+        client.download_input(job, dest)
+    assert dest.stat().st_size <= 100_000
 
 
 def test_download_has_a_total_deadline_and_renews_the_lease(stub, tmp_path):
