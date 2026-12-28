@@ -12,9 +12,14 @@ the household rules from the design (§6), in order of who wins:
 
 idle time is best-effort per OS — Windows asks the input queue, macOS
 asks the HID system, Linux asks xprintidle when it's there. when nobody
-can say, the governor falls back to CPU load alone and says so: unknown
-idle never *starts* a yield (a job is not killed on a guess), it just
-can't open the gate by itself.
+can say (a headless box, a container, Wayland), unknown idle can't open
+the gate by itself: a single quiet CPU reading proves nothing, because
+a person typing and browsing keeps a modern CPU nearly idle. instead
+the governor has to *watch* the CPU stay under the cap for the whole
+idle window before the first job may start — or the owner opts in
+explicitly (``allow_unknown_idle``) for a box that is headless on
+purpose. and unknown idle never *starts* a yield either: a job is not
+killed on a guess.
 """
 
 from __future__ import annotations
@@ -31,6 +36,11 @@ from processync import config as config_mod
 # a job yields when the last input was more recent than this: somebody
 # is at the machine now
 YIELD_IDLE_S = 30.0
+
+# when idle time is unknown, CPU samples count as "watched quiet" only
+# if they cover the window without a gap bigger than this — a process
+# that slept or stalled for ten minutes did not watch anything
+MAX_SAMPLE_GAP_S = 120.0
 
 
 def _idle_windows() -> Optional[float]:
@@ -111,13 +121,18 @@ class LocalGovernor:
     def __init__(self, home: Path, settings: dict, *,
                  idle_fn: Callable[[], Optional[float]] = system_idle_seconds,
                  cpu_fn: Callable[[], float] = system_cpu_percent,
-                 battery_fn: Callable[[], bool] = system_on_battery):
+                 battery_fn: Callable[[], bool] = system_on_battery,
+                 clock_fn: Callable[[], float] = time.monotonic):
         self.home = home
         self.settings = settings
         self._idle_fn = idle_fn
         self._cpu_fn = cpu_fn
         self._battery_fn = battery_fn
+        self._clock_fn = clock_fn
         self._idle_cache: tuple[float, Optional[float]] = (0.0, None)
+        # (clock, cpu%) readings, kept for the unknown-idle path: the
+        # gate there is earned by watching, so the watching is recorded
+        self._cpu_samples: list[tuple[float, float]] = []
 
     # ── probes ──────────────────────────────────────────────────────────
 
@@ -141,14 +156,55 @@ class LocalGovernor:
             return False, "paused by the owner"
         if self.on_battery() and not self.settings.get("allow_on_battery", False):
             return False, "on battery"
-        idle = self.idle_seconds()
         needed = float(self.settings.get("idle_minutes", 10.0)) * 60.0
-        if idle is not None and idle < needed:
-            return False, f"the machine was used {idle:.0f}s ago"
-        cpu = self._cpu_fn()
-        if cpu > float(self.settings.get("cpu_max_percent", 35.0)):
-            return False, f"the machine is busy (cpu {cpu:.0f}%)"
-        return True, "idle"
+        cpu_cap = float(self.settings.get("cpu_max_percent", 35.0))
+        idle = self.idle_seconds()
+        if idle is not None:
+            if idle < needed:
+                return False, f"the machine was used {idle:.0f}s ago"
+            cpu = self._cpu_fn()
+            if cpu > cpu_cap:
+                return False, f"the machine is busy (cpu {cpu:.0f}%)"
+            return True, "idle"
+        # idle time is unknowable on this system. a momentary quiet CPU
+        # reading opens the gate only when the owner opted in for a
+        # deliberately headless box; otherwise the quiet has to be
+        # watched for the whole idle window first.
+        if self.settings.get("allow_unknown_idle", False):
+            cpu = self._cpu_fn()
+            if cpu > cpu_cap:
+                return False, f"the machine is busy (cpu {cpu:.0f}%)"
+            return True, "idle unknown; the owner opted in, and the cpu is quiet"
+        return self._watched_quiet_cpu(needed, cpu_cap)
+
+    def _watched_quiet_cpu(self, needed: float, cpu_cap: float) -> tuple[bool, str]:
+        """the unknown-idle gate: sample the CPU now, and open only when
+        the samples on record cover the whole idle window — no gaps, and
+        nothing over the cap anywhere in it."""
+        now = self._clock_fn()
+        self._cpu_samples.append((now, self._cpu_fn()))
+        window_start = now - needed
+        # drop history the window has moved past, but keep the newest
+        # sample at or before the window's start: it is the proof that
+        # the watching began at least one full window ago
+        older = [s for s in self._cpu_samples if s[0] <= window_start]
+        self._cpu_samples = (older[-1:] if older else []) + \
+            [s for s in self._cpu_samples if s[0] > window_start]
+        watched = (f"idle time can't be read on this system, and the cpu hasn't "
+                   f"been watched quiet for a full {needed / 60.0:.0f} minutes yet")
+        if not older:
+            return False, watched
+        previous = window_start
+        for at, cpu in self._cpu_samples:
+            if at - previous > MAX_SAMPLE_GAP_S:
+                return False, watched
+            if at > window_start and cpu > cpu_cap:
+                return False, (f"the cpu was busy ({cpu:.0f}%) while being watched "
+                               f"for idle, and idle time can't be read on this system")
+            previous = max(previous, at)
+        if now - previous > MAX_SAMPLE_GAP_S:
+            return False, watched
+        return True, "idle (unreadable here; the cpu was watched quiet instead)"
 
     def should_yield(self) -> tuple[bool, str]:
         """(must the running job stop now, why) — checked every few

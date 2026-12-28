@@ -24,7 +24,7 @@ from typing import Optional
 from processync import config as config_mod
 from processync.client import ClientError, ServerClient
 from processync.governor import LocalGovernor
-from processync.identity import load_or_create_identity
+from processync.identity import load_identity, load_or_create_identity
 from processync.runner import Runner, WorkerState
 
 
@@ -107,10 +107,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def _cmd_status(args: argparse.Namespace) -> int:
     home = config_mod.config_home()
     cfg = config_mod.load_config(home)
-    identity = load_or_create_identity(home)
+    identity = load_identity(home)  # status is a look, not a first run
     print(f"config dir:   {home}")
-    print(f"fingerprint:  {identity.fingerprint}")
-    print(f"lookup id:    {identity.lookup_id}")
+    print(f"fingerprint:  {identity.fingerprint if identity else '(none yet — pair first)'}")
+    print(f"lookup id:    {identity.lookup_id if identity else '(none yet)'}")
     print(f"server:       {cfg.server_url or '(not paired)'}")
     print(f"paired:       {bool(cfg.get('paired'))}")
     pause = config_mod.read_pause(home)

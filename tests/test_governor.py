@@ -35,10 +35,73 @@ def test_battery_blocks_unless_allowed(tmp_path):
     assert ok
 
 
-def test_unknown_idle_falls_back_to_cpu_only(tmp_path):
-    ok, _ = _governor(tmp_path, idle=None).can_start_heavy()
+class _Clock:
+    """a monotonic clock the test moves by hand."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def _unknown_idle_governor(tmp_path, clock, cpu_fn, **settings):
+    base = {"idle_minutes": 10.0, "cpu_max_percent": 35.0, "allow_on_battery": False}
+    base.update(settings)
+    return LocalGovernor(tmp_path, base,
+                         idle_fn=lambda: None, cpu_fn=cpu_fn,
+                         battery_fn=lambda: False, clock_fn=clock)
+
+
+def test_unknown_idle_single_quiet_reading_opens_nothing(tmp_path):
+    # the old behaviour let one quiet CPU reading open the gate on any
+    # machine that can't report idle — which is most Linux boxes, and
+    # a person typing keeps a CPU quiet. one reading proves nothing.
+    clock = _Clock()
+    gov = _unknown_idle_governor(tmp_path, clock, lambda: 5.0)
+    ok, why = gov.can_start_heavy()
+    assert not ok and "watched" in why
+
+
+def test_unknown_idle_watched_quiet_for_the_window_opens(tmp_path):
+    clock = _Clock()
+    gov = _unknown_idle_governor(tmp_path, clock, lambda: 5.0)
+    ok = False
+    for minute in range(11):  # a reading a minute for the whole window
+        clock.now = minute * 60.0
+        ok, _ = gov.can_start_heavy()
     assert ok
-    ok, _ = _governor(tmp_path, idle=None, cpu=99.0).can_start_heavy()
+
+
+def test_unknown_idle_cpu_spike_in_the_window_closes_it(tmp_path):
+    clock = _Clock()
+    cpu = {"value": 5.0}
+    gov = _unknown_idle_governor(tmp_path, clock, lambda: cpu["value"])
+    for minute in range(11):
+        clock.now = minute * 60.0
+        cpu["value"] = 90.0 if minute == 5 else 5.0  # one busy minute
+        ok, why = gov.can_start_heavy()
+    assert not ok and "busy" in why
+
+
+def test_unknown_idle_gap_in_the_watching_closes_it(tmp_path):
+    clock = _Clock()
+    gov = _unknown_idle_governor(tmp_path, clock, lambda: 5.0)
+    gov.can_start_heavy()          # one reading at t=0...
+    clock.now = 600.0              # ...and the next a window later:
+    ok, why = gov.can_start_heavy()  # nothing was watched in between
+    assert not ok and "watched" in why
+
+
+def test_unknown_idle_opt_in_uses_the_momentary_reading(tmp_path):
+    # a deliberately headless box may opt in; then the old fallback —
+    # the momentary CPU reading alone — is the owner's chosen rule
+    clock = _Clock()
+    gov = _unknown_idle_governor(tmp_path, clock, lambda: 5.0, allow_unknown_idle=True)
+    ok, _ = gov.can_start_heavy()
+    assert ok
+    gov = _unknown_idle_governor(tmp_path, clock, lambda: 99.0, allow_unknown_idle=True)
+    ok, _ = gov.can_start_heavy()
     assert not ok
 
 

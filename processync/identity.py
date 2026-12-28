@@ -157,6 +157,14 @@ def write_key_file(home: str | Path, key: str) -> Path:
     return file
 
 
+def load_identity(home: str | Path) -> WorkerIdentity | None:
+    """the identity in the config dir ``home``, or None when this machine
+    has none yet. never creates one — read-only commands (status) use
+    this, so looking at the worker doesn't mint it an identity."""
+    key = read_key_file(home)
+    return WorkerIdentity(key=key) if key is not None else None
+
+
 def load_or_create_identity(home: str | Path) -> WorkerIdentity:
     """the identity in the config dir ``home``, made on first use."""
     key = read_key_file(home)

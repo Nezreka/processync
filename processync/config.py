@@ -33,6 +33,12 @@ DEFAULTS: dict[str, Any] = {
     "paired": False,             # the server approved the claim
     "idle_minutes": 10.0,        # untouched this long before heavy work
     "cpu_max_percent": 35.0,     # machine busier than this: no new heavy work
+    "allow_unknown_idle": False,  # systems that can't report idle time
+                                  # (headless, Docker, Wayland): by default the
+                                  # governor must watch the CPU stay quiet for
+                                  # the whole idle window before starting; this
+                                  # opt-in (for deliberately headless boxes)
+                                  # lets a single quiet CPU reading open the gate
     "allow_on_battery": False,   # heavy work on battery power
     "heartbeat_seconds": 30.0,   # check-in cadence while enabled
     "disabled_heartbeat_seconds": 120.0,  # ...while the server has us off
@@ -44,6 +50,7 @@ _ENV_OVERRIDES = {
     "PROCESSYNC_SERVER": "server_url",
     "PROCESSYNC_IDLE_MINUTES": "idle_minutes",
     "PROCESSYNC_CPU_MAX_PERCENT": "cpu_max_percent",
+    "PROCESSYNC_ALLOW_UNKNOWN_IDLE": "allow_unknown_idle",
     "PROCESSYNC_ALLOW_ON_BATTERY": "allow_on_battery",
     "PROCESSYNC_STATUS_PORT": "status_port",
 }
@@ -146,7 +153,14 @@ def set_pause(home: Path, *, hours: Optional[float] = None, indefinite: bool = F
     else:
         state = {"mode": "timed", "until": (now or time.time()) + (hours or 1.0) * 3600.0,
                  "set_at": now or time.time()}
-    (home / PAUSE_FILE_NAME).write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    # written the way config.json is: tmp file, then replace. a bare
+    # write can be read half-finished by the running worker, and a torn
+    # read parses as "not paused" — the failure would land on the owner,
+    # whose pause is supposed to outrank everything.
+    file = home / PAUSE_FILE_NAME
+    tmp = file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(file)
     return state
 
 
