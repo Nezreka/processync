@@ -16,6 +16,10 @@ the runner reports the job as yielded, not failed.
 
 from __future__ import annotations
 
+import math
+import os
+import tempfile
+import wave
 from typing import Any
 
 import numpy as np
@@ -34,6 +38,27 @@ def analyze_file(path: str) -> tuple[dict[str, Any], bytes]:
         raise AnalysisError(str(exc)) from exc
     blob = np.asarray(result["features"], dtype="<f4").tobytes()
     return result, blob
+
+
+def self_check() -> None:
+    """a made-up song through the whole analysis. raises AnalysisError with
+    the reason when this machine can't do the work."""
+    rate = 22050
+    t = np.arange(rate * 12) / rate
+    beat = np.exp(-18 * ((t * 2) % 1)) * np.random.default_rng(3).uniform(-1, 1, t.size)
+    song = 0.3 * np.sin(2 * math.pi * 220 * t) + 0.2 * np.sin(2 * math.pi * 330 * t) + 0.4 * beat
+    fd, path = tempfile.mkstemp(prefix="processync-check-", suffix=".wav")
+    try:
+        with os.fdopen(fd, "wb") as raw, wave.open(raw, "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(rate)
+            out.writeframes((song * 30000).astype("<i2").tobytes())
+        result, blob = analyze_file(path)
+        if not blob or not result.get("bpm"):
+            raise AnalysisError("the test song came back empty")
+    finally:
+        os.unlink(path)
 
 
 def kill_current() -> None:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "processync"
-version = "0.1.0"
+version = "0.1.1"
 description = "Processync — a companion worker for SoulSync: idle home machines take heavy background jobs (song analysis first) off the server's hands."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,7 +12,9 @@ license = { text = "MIT" }
 dependencies = [
     "cryptography>=41",
     "numpy>=1.26",
-    "librosa>=0.10",
+    # the version soulsync's own requirements.txt pins: the analysis stands on
+    # librosa's insides, and 1.x moved them (every song failed)
+    "librosa==0.11.0",
     "soundfile>=0.12",
     "psutil>=5.9",
 ]

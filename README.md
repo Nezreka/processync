@@ -84,6 +84,20 @@ docker compose up -d
 While it runs, the status page is at **http://127.0.0.1:8799** —
 current state, the job in flight, counts, and the pause buttons.
 
+Before its first job the worker runs a made-up song through the
+analysis. If that fails it says why in the log and on the status page
+and asks the server for nothing.
+
+## Update
+
+```sh
+git pull
+pip install .                # in the environment it was installed in
+# or: docker compose up -d --build
+```
+
+Then restart `processync run`. The pairing stays.
+
 ## Day-to-day commands
 
 ```sh

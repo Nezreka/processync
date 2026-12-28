@@ -52,6 +52,10 @@ STALE_TEMP_MIN_AGE_S = 60.0
 # the result is dropped and the job released
 RESULT_ATTEMPTS = 3
 
+# a machine that can't do the work asks for none, and tries itself again
+# after this long
+CHECK_AGAIN_S = 3600.0
+
 
 def sweep_stale_temps(temp_dir: Optional[Path] = None, *,
                       now: Optional[float] = None) -> int:
@@ -100,7 +104,7 @@ class WorkerState:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self.mode = "starting"      # off | idle | working | paused | waiting
+        self.mode = "starting"      # off | idle | working | paused | waiting | broken
         self.detail = ""
         self.current_job: Optional[str] = None
         self.completed = 0
@@ -134,6 +138,9 @@ class Runner:
         self.settings = settings
         self.state = state or WorkerState()
         self._stop = threading.Event()
+        self._fit = False
+        self._check_after = 0.0
+        self._problem = ""
 
     def stop(self) -> None:
         self._stop.set()
@@ -168,12 +175,36 @@ class Runner:
             self.state.set("paused" if why.startswith("paused") else "idle", why)
             self._sleep(float(self.settings.get("poll_seconds", 15.0)))
             return False
+        if not self._can_work():
+            self.state.set("broken", self._problem)
+            self._sleep(float(self.settings.get("disabled_heartbeat_seconds", 120.0)))
+            return False
         job = self.client.claim_job(JOB_TYPES, max_jobs=1)
         if job is None:
             self.state.set("idle", "nothing to do")
             self._sleep(float(self.settings.get("poll_seconds", 15.0)))
             return False
         self.run_job(job)
+        return True
+
+    def _can_work(self) -> bool:
+        """one made-up song before the first real one. every real song a
+        broken install fails is a mark against that song at the server."""
+        if self._fit:
+            return True
+        now = time.monotonic()
+        if self._problem and now < self._check_after:
+            return False
+        self.state.set("working", "testing this machine with a made-up song")
+        try:
+            analysis_runner.self_check()
+        except Exception as exc:  # noqa: BLE001 - whatever it is, no songs
+            self._problem = f"this machine can't analyse songs: {exc}"
+            self._check_after = now + CHECK_AGAIN_S
+            logger.error("%s. asking for none until that's fixed", self._problem)
+            return False
+        self._fit, self._problem = True, ""
+        logger.info("the test song worked, ready for real ones")
         return True
 
     def _sleep(self, seconds: float) -> None:
