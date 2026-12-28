@@ -60,7 +60,7 @@ because they are job handlers, not analysis: they live at
 | `markers_runner.py`: `probe_duration`, the analyze window math | `core/video/markers/service.py` | the source is the input proxy's URL, not a local path or a media-server stream; the job doc's `is_movie` flag is honored the way `service.analyze` honors `ctx.is_movie` — the credits scan spans min(900s, duration×0.4) for a movie vs min(420s, duration×0.4) for an episode (absent flag), `find_credits` gets the real flag, prints are computed only for non-movies (a movie's are all null), and the local 60 s duration floor is mirrored (shorter, or unprobeable, fails the job) |
 | `markers_runner.py`: `_ffprobe_for` | `core/player/transcode.py` (`ffprobe_for`) | verbatim |
 | `thumbs_runner.py`: `_filters` | `core/player/chapter_thumbs.py` | a `width` parameter (the job's params carry it; the original reads its module constant, which is the same 320 the server sends) |
-| `thumbs_runner.py`: `_has_filter`, `_can_tonemap` | `core/player/transcode.py` (`has_filter`, `can_tonemap`) | verbatim, cache globals renamed |
+| `thumbs_runner.py`: `_has_filter`, `_can_tonemap` | `core/player/transcode.py` (`has_filter`, `can_tonemap`) | cache globals renamed; the filter probe runs through the worker's tracked runner instead of a bare `subprocess.run`, so a yield can kill it, and it takes the job's cancellation flag |
 | `thumbs_runner.py`: `command`, `generate` | `core/video/preview_thumbs.py` | no destination folder / placement / swap-in (the server places the sheets it receives); geometry from the job's params; the run goes through the tracked runner; sheets are returned as paths for upload instead of being renamed into a `.trickplay` folder |
 
 New in Phase 2 (written for Processync, not copied):

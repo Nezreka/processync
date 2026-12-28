@@ -167,6 +167,16 @@ loudness, markers and thumbnails handlers are likewise SoulSync's own
 code (same provenance file), run as tracked ffmpeg subprocesses the
 local governor can kill mid-job when the machine is wanted back.
 
+One honest residual in that proxy design: the loopback proxy's
+unguessable per-job token is part of the URL ffmpeg is handed, so it
+appears in ffmpeg's command line — visible in `/proc/<pid>/cmdline`
+to other processes running as the same user on that machine. The
+token is minted per job, opens exactly that job's one input file,
+answers on loopback only, and dies with the job (a yield now waits
+for the job's work thread — and with it the proxy — to actually
+finish). On a same-user household machine that exposure is accepted;
+it is recorded here so it is a documented residual, not a surprise.
+
 ## Development
 
 ```sh

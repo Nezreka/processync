@@ -6,10 +6,13 @@ clean for the next song."""
 import threading
 import time
 
+import numpy as np
 import pytest
 
-from processync import analysis_runner
+from processync import analysis_runner, markers_runner, thumbs_runner
 from processync.analysis import isolated
+from processync.procutil import CancelledError
+from processync.runner import Runner, WorkerState
 
 isolated.NEEDS_MB = 64  # see test_roundtrip.py: deployment policy, tight test box
 
@@ -56,3 +59,67 @@ def test_kill_current_yields_and_recovers(song):
     assert result["feature_version"] == 3
     assert len(blob) == len(result["features"]) * 4
     isolated.shutdown()
+
+
+# ── phase 2: a yield must wait for a non-subprocess stage ──────────────
+
+class _YieldGovernor:
+    def should_yield(self):
+        return True, "the machine is wanted back"
+
+
+class _StubClient:
+    def job_heartbeat(self, job_id):
+        pass
+
+
+def test_yield_waits_for_a_non_subprocess_stage_to_die():
+    """a phase-2 handler stuck in numpy work has no subprocess for
+    kill_current to kill (kill_fn here is a deliberate no-op). the
+    wrapper must set the cancellation flag, the stage must poll it and
+    stop, and "yielded" must not be returned while the work thread
+    still lives — the old wrapper joined 15s, gave up, and reported
+    yielded anyway."""
+    runner = Runner(_StubClient(), _YieldGovernor(), {}, WorkerState())
+    pcm = np.random.default_rng(1).integers(
+        -20000, 20000, size=markers_runner.RATE * 120, dtype=np.int16)
+    finished = threading.Event()
+
+    def work(cancel):
+        try:
+            while True:
+                markers_runner.own_fingerprint(pcm, cancel=cancel)
+        finally:
+            finished.set()
+
+    outcome, why = runner._run_with_governor(
+        {"job_id": "job-yield", "lease_seconds": 600}, work, lambda: None)
+    assert outcome == "yielded"
+    assert why == "the machine is wanted back"
+    # the thread is *dead*, not merely abandoned: its finally ran
+    # before the wrapper returned, so nothing of this job (work, or
+    # the input proxy a real handler holds) outlives the outcome, and
+    # the loop — which claims only after run_job returns — cannot
+    # claim the next job while this one still lives
+    assert finished.is_set()
+
+
+def test_thumbnail_upload_loop_stops_between_sheets_on_cancel(tmp_path, monkeypatch):
+    sheets = []
+    for i in range(3):
+        sheet = tmp_path / f"{i}.jpg"
+        sheet.write_bytes(b"\xff\xd8" + bytes([i]) * 16)
+        sheets.append(sheet)
+    monkeypatch.setattr(thumbs_runner, "generate", lambda *a, **k: sheets)
+    cancel = threading.Event()
+    uploads: list[str] = []
+
+    class Client:
+        def upload_result_file(self, job_id, name, path):
+            uploads.append(name)
+            cancel.set()          # the yield lands mid-loop
+
+    job = {"job_id": "job-thumbs", "params": {"duration_s": 20.0}}
+    with pytest.raises(CancelledError):
+        thumbs_runner.run_thumbnails(job, "proxy://source", Client(), cancel=cancel)
+    assert uploads == ["0.jpg"]   # the released job got no more sheets

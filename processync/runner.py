@@ -284,24 +284,26 @@ class Runner:
                     heartbeat_every=max(10.0, lease / 3.0),
                     deadline_seconds=max(30.0, lease * 0.75))
                 if job_type == "analysis":
-                    def work() -> Any:
+                    def work(cancel: threading.Event) -> Any:
                         result, blob = analysis_runner.analyze_file(str(tmp))
                         return "analysis", result, blob
                     return self._run_with_governor(job, work, analysis_runner.kill_current)
                 return self._run_with_governor(
-                    job, lambda: ("payload", loudness_runner.run_loudness(job, str(tmp))),
+                    job, lambda cancel: ("payload", loudness_runner.run_loudness(
+                        job, str(tmp), cancel=cancel)),
                     loudness_runner.kill_current)
             finally:
                 tmp.unlink(missing_ok=True)     # workers hold nothing
         if job_type == "markers":
-            def work_markers() -> Any:
+            def work_markers(cancel: threading.Event) -> Any:
                 with self.client.input_proxy(job) as source:
-                    return "payload", markers_runner.run_markers(job, source)
+                    return "payload", markers_runner.run_markers(job, source, cancel=cancel)
             return self._run_with_governor(job, work_markers, markers_runner.kill_current)
 
-        def work_thumbs() -> Any:
+        def work_thumbs(cancel: threading.Event) -> Any:
             with self.client.input_proxy(job) as source:
-                return "payload", thumbs_runner.run_thumbnails(job, source, self.client)
+                return "payload", thumbs_runner.run_thumbnails(
+                    job, source, self.client, cancel=cancel)
         return self._run_with_governor(job, work_thumbs, thumbs_runner.kill_current)
 
     def _deliver(self, job_id: str, delivery: Any) -> bool:
@@ -352,23 +354,36 @@ class Runner:
 
     def _analyze_with_governor(self, job: dict[str, Any], path: Path) -> tuple[str, Any]:
         """the analysis through the shared wrapper (kept for its name)."""
-        def work() -> Any:
+        def work(cancel: threading.Event) -> Any:
             result, blob = analysis_runner.analyze_file(str(path))
             return result, blob
         return self._run_with_governor(job, work, analysis_runner.kill_current)
 
     def _run_with_governor(self, job: dict[str, Any], work_fn: Any, kill_fn: Any) -> tuple[str, Any]:
-        """run ``work_fn`` in a thread; the calling thread renews the
-        lease and watches for a yield, ending the handler's subprocess
-        (``kill_fn``) when the governor takes the machine back. returns
-        ("done", work_fn's value), ("yielded", why) or ("failed", error).
-        every handler wraps in this — the lease and the yield are the
-        worker's contract, whatever the job type."""
+        """run ``work_fn(cancel)`` in a thread; the calling thread renews
+        the lease and watches for a yield. on a yield it sets the job's
+        cooperative cancellation flag *and* ends the handler's
+        subprocess (``kill_fn``): the subprocess stages die by the kill,
+        the non-subprocess stages (numpy fingerprint/envelope work, the
+        sheet upload loop, the filter probe) poll the flag between
+        chunks and stop themselves — there is nothing else that can
+        stop them.
+
+        no outcome is reported until the work thread has actually
+        finished: the join after a yield has no give-up timeout. the
+        chunk-polling stages make that wait bounded, and it is what
+        keeps a yielded job's thread (and its loopback input proxy)
+        from outliving the job — and keeps the loop from claiming the
+        next job while the previous one still lives. returns
+        ("done", work_fn's value), ("yielded", why) or
+        ("failed", error). every handler wraps in this — the lease and
+        the yield are the worker's contract, whatever the job type."""
         box: dict[str, Any] = {}
+        cancel = threading.Event()
 
         def work() -> None:
             try:
-                box["value"] = work_fn()
+                box["value"] = work_fn(cancel)
             except Exception as exc:  # noqa: BLE001 - reported as the job's failure
                 box["error"] = exc
 
@@ -391,8 +406,11 @@ class Runner:
                 give_up, why = self.governor.should_yield()
                 if give_up:
                     yielded = why
+                    cancel.set()
                     kill_fn()
-                    thread.join(timeout=15.0)
+                    # no timeout: "yielded" is only true once the work
+                    # thread is dead (see the docstring)
+                    thread.join()
                     break
         if yielded is not None:
             return "yielded", yielded

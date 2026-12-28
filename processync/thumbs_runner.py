@@ -21,15 +21,14 @@ from __future__ import annotations
 
 import hashlib
 import shutil
-import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from processync.analysis.ffmpeg_locator import ffmpeg_path
 from processync.markers_runner import low_priority
-from processync.procutil import ProcessTracker
+from processync.procutil import ProcessTracker, check_cancelled
 
 _tracker = ProcessTracker()
 
@@ -65,10 +64,16 @@ _filter_sets: Dict[str, set] = {}
 _filters_lock = threading.Lock()
 
 
-def _has_filter(ffmpeg: str, name: str) -> bool:
+def _has_filter(ffmpeg: str, name: str,
+                cancel: Optional[threading.Event] = None) -> bool:
     """is this ffmpeg built with that filter (zscale needs libzimg), asked once.
     a failed or timed-out probe isn't cached, so one transient hiccup never
-    disables tone mapping until the server restarts"""
+    disables tone mapping until the server restarts.
+
+    adaptation: the probe runs through this worker's tracked runner,
+    not a bare subprocess.run — a yield can kill it mid-probe, and the
+    cancellation flag is checked before it starts."""
+    check_cancelled(cancel)
     key = (ffmpeg, name)
     with _filters_lock:
         if key in _filters_cache:
@@ -76,11 +81,11 @@ def _has_filter(ffmpeg: str, name: str) -> bool:
         known = _filter_sets.get(ffmpeg)
     if known is None:
         try:
-            res = subprocess.run([ffmpeg, "-hide_banner", "-filters"], capture_output=True,  # noqa: S603
-                                 text=True, errors="replace", timeout=20)
+            res = _tracker.run([ffmpeg, "-hide_banner", "-filters"], timeout=20)
             if res.returncode != 0 or not res.stdout:
                 return False
-            parsed = {line.split()[1] for line in res.stdout.splitlines() if len(line.split()) >= 2}
+            text = res.stdout.decode("utf-8", "replace")
+            parsed = {line.split()[1] for line in text.splitlines() if len(line.split()) >= 2}
         except Exception:  # noqa: BLE001 - can't tell: no, and don't poison the cache
             return False
         with _filters_lock:
@@ -92,11 +97,12 @@ def _has_filter(ffmpeg: str, name: str) -> bool:
     return answer
 
 
-def _can_tonemap(ffmpeg: str) -> bool:
+def _can_tonemap(ffmpeg: str, cancel: Optional[threading.Event] = None) -> bool:
     """can this ffmpeg tone map HDR to SDR: the chain needs zscale (which
     reads the HDR picture) and the tonemap filter (which maps it) both —
     one without the other is a command ffmpeg refuses"""
-    return _has_filter(ffmpeg, "zscale") and _has_filter(ffmpeg, "tonemap")
+    return _has_filter(ffmpeg, "zscale", cancel=cancel) and _has_filter(
+        ffmpeg, "tonemap", cancel=cancel)
 
 
 # ── copied from SoulSync core/video/preview_thumbs.py ───────────────────
@@ -113,14 +119,16 @@ def command(ffmpeg: str, video_path: str, out_dir: Path, *, hdr: bool = False,
 
 def generate(ffmpeg: str, video_path: str, out_dir: Path, *, duration_s: Any = None,
              hdr: bool = False, width: int = WIDTH, cols: int = COLS, rows: int = ROWS,
-             interval_s: int = INTERVAL_S) -> List[Path]:
+             interval_s: int = INTERVAL_S,
+             cancel: Optional[threading.Event] = None) -> List[Path]:
     """make the sheets into ``out_dir`` and return their paths: b-frames
     skipped first, keyframes only on failure, exactly like the original."""
-    tonemap = bool(hdr and _can_tonemap(ffmpeg))
+    tonemap = bool(hdr and _can_tonemap(ffmpeg, cancel=cancel))
     # paused time doesn't count; a 3 hour 4k film on a slow box still finishes
     timeout = max(1800.0, (duration_s or 3600) * 1.5)
     res = None
     for skip in ("bidir", "nokey"):
+        check_cancelled(cancel)
         for old in out_dir.glob("*.jpg"):
             old.unlink()
         res = _tracker.run(low_priority() + command(
@@ -145,7 +153,8 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def run_thumbnails(job: dict[str, Any], source: str, client: Any) -> dict[str, Any]:
+def run_thumbnails(job: dict[str, Any], source: str, client: Any,
+                   cancel: Optional[threading.Event] = None) -> dict[str, Any]:
     """the job's result payload: generate the sheets, upload each one,
     then ``{thumbnails: {sheets: [{name, size_bytes, sha256}],
     total_bytes, duration_s}}``. the temp dir is removed either way."""
@@ -162,10 +171,15 @@ def run_thumbnails(job: dict[str, Any], source: str, client: Any) -> dict[str, A
             width=int(params.get("width") or WIDTH),
             cols=int(params.get("cols") or COLS),
             rows=int(params.get("rows") or ROWS),
-            interval_s=int(params.get("interval_s") or INTERVAL_S))
+            interval_s=int(params.get("interval_s") or INTERVAL_S),
+            cancel=cancel)
         manifest = []
         total = 0
         for sheet in sheets:
+            # the yield polling point for the upload stage: uploading
+            # is this worker's own loop, no subprocess to kill, and a
+            # released job must not keep receiving sheets
+            check_cancelled(cancel)
             size = sheet.stat().st_size
             manifest.append({"name": sheet.name, "size_bytes": size, "sha256": _sha256(sheet)})
             total += size

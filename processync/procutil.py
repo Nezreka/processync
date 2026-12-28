@@ -16,6 +16,21 @@ import threading
 from typing import Optional
 
 
+class CancelledError(RuntimeError):
+    """the job's cooperative cancellation flag was set: the local
+    governor took the machine back and the stage in flight stopped at
+    its next polling point. raised only inside the job's work thread;
+    the governor wrapper turns it into the job's "yielded" outcome."""
+
+
+def check_cancelled(cancel: Optional[threading.Event]) -> None:
+    """the polling point every long non-subprocess stage calls between
+    chunks: killing a subprocess does nothing for numpy work or an
+    upload loop, so those stages stop themselves here."""
+    if cancel is not None and cancel.is_set():
+        raise CancelledError("the job was yielded")
+
+
 class ProcessTracker:
     """the subprocesses one handler has in flight right now."""
 

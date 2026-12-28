@@ -16,9 +16,10 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import threading
 from typing import Any, Dict, Optional
 
-from processync.procutil import ProcessTracker
+from processync.procutil import ProcessTracker, check_cancelled
 
 _tracker = ProcessTracker()
 
@@ -142,9 +143,13 @@ def measure_loudness(file_path: str, *, audio_stream: Optional[int] = None,
 
 # ── the handler ─────────────────────────────────────────────────────────
 
-def run_loudness(job: dict[str, Any], path: str) -> dict[str, Any]:
+def run_loudness(job: dict[str, Any], path: str,
+                 cancel: Optional[threading.Event] = None) -> dict[str, Any]:
     """the job's result payload: ``{loudness: {...}}``, the two scalars
-    only — no gains (the server derives those)."""
+    only — no gains (the server derives those). the measurement itself
+    is one tracked ffmpeg (kill_current ends it); the flag is checked
+    before it starts."""
+    check_cancelled(cancel)
     try:
         parsed = measure_loudness(path)
     except (RuntimeError, FileNotFoundError) as exc:

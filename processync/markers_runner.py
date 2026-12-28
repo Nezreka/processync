@@ -30,13 +30,14 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 
 from processync.analysis.ffmpeg_locator import ffmpeg_path
-from processync.procutil import ProcessTracker
+from processync.procutil import ProcessTracker, check_cancelled
 
 _tracker = ProcessTracker()
 
@@ -141,15 +142,17 @@ _BANDS = np.geomspace(300.0, 2000.0, 34)   # files' frames don't line up to the 
 _SMOOTH = 3
 
 
-def own_fingerprint(pcm: np.ndarray, rate: int = RATE) -> np.ndarray:
+def own_fingerprint(pcm: np.ndarray, rate: int = RATE,
+                    cancel: Optional[threading.Event] = None) -> np.ndarray:
     """one uint32 per HOP samples, from band-energy changes (pure numpy).
     log energies over long, smoothed windows: the same sound read half a
     step later still gives (nearly) the same bits."""
     width = _FRAME + 511 * HOP
-    return _from_blocks((pcm[i:i + width] for i in range(0, pcm.size, 512 * HOP)), rate)
+    return _from_blocks((pcm[i:i + width] for i in range(0, pcm.size, 512 * HOP)),
+                        rate, cancel=cancel)
 
 
-def _from_blocks(blocks, rate: int) -> np.ndarray:
+def _from_blocks(blocks, rate: int, cancel: Optional[threading.Event] = None) -> np.ndarray:
     window = np.hanning(_FRAME).astype(np.float32)
     freqs = np.fft.rfftfreq(_FRAME, 1.0 / rate)
     bins = np.digitize(freqs, _BANDS) - 1
@@ -158,6 +161,9 @@ def _from_blocks(blocks, rate: int) -> np.ndarray:
         bands[bins == b, b] = 1.0
     energies = []
     for pcm in blocks:
+        # a block at a time is the yield polling point: there is no
+        # subprocess to kill in here, so the stage stops itself
+        check_cancelled(cancel)
         if pcm.size < _FRAME:
             break
         x = np.multiply(pcm, 1.0 / 32768, dtype=np.float32)
@@ -181,7 +187,8 @@ def _from_blocks(blocks, rate: int) -> np.ndarray:
     return np.concatenate([[0], vals]).astype(np.uint32)
 
 
-def envelope(pcm: np.ndarray, rate: int = RATE, hz: int = ENV_HZ) -> np.ndarray:
+def envelope(pcm: np.ndarray, rate: int = RATE, hz: int = ENV_HZ,
+             cancel: Optional[threading.Event] = None) -> np.ndarray:
     """loudness every 1/hz s as dBFS + 100, 0..100 (uint8)"""
     win = rate // hz
     n = pcm.size // win
@@ -189,6 +196,7 @@ def envelope(pcm: np.ndarray, rate: int = RATE, hz: int = ENV_HZ) -> np.ndarray:
     # a block at a time: the sound as floats, twice, was 55 MB for the first
     # eleven minutes and 230 for 45, in the server's own memory (#2936)
     for i in range(0, n, 4096):
+        check_cancelled(cancel)     # the yield polling point, as above
         x = pcm[i * win: min(n, i + 4096) * win].astype(np.float32).reshape(-1, win) / 32768.0
         db = 20 * np.log10(np.sqrt(np.mean(x * x, axis=1) + 1e-12))
         out[i:i + 4096] = np.clip(np.round(db + 100), 0, 100).astype(np.uint8)
@@ -196,25 +204,27 @@ def envelope(pcm: np.ndarray, rate: int = RATE, hz: int = ENV_HZ) -> np.ndarray:
 
 
 def fingerprint(pcm: np.ndarray, offset: float, algo: str,
-                fpcalc: Optional[str]) -> Optional[Print]:
+                fpcalc: Optional[str],
+                cancel: Optional[threading.Event] = None) -> Optional[Print]:
     """the region's fingerprint and envelope, in the job's algorithm
     only. chromaprint that fpcalc can't produce is a failure, not a
     quiet fall back to the built-in algorithm (see the module docstring)."""
     if pcm.size < RATE * 3:
         return None
-    env = envelope(pcm)
+    env = envelope(pcm, cancel=cancel)
     if algo == "chromaprint":
         fp = chromaprint(fpcalc, pcm) if fpcalc else None
         if fp is None or fp.size <= 8:
             raise MarkersError("fpcalc couldn't fingerprint this audio")
         return Print(fp, offset, STEP, "chromaprint", env)
-    fp = own_fingerprint(pcm)
+    fp = own_fingerprint(pcm, cancel=cancel)
     if fp.size < 8:
         return None
     return Print(fp, offset, STEP, "soulsync", env)
 
 
-def recap_print(ffmpeg: str, source: str, algo: str, fpcalc: Optional[str]) -> Optional[Print]:
+def recap_print(ffmpeg: str, source: str, algo: str, fpcalc: Optional[str],
+                cancel: Optional[threading.Event] = None) -> Optional[Print]:
     """the whole soundtrack's fingerprint, for recaps. no envelope.
 
     adaptation: the server streams the decode through a pipe so a whole
@@ -229,7 +239,7 @@ def recap_print(ffmpeg: str, source: str, algo: str, fpcalc: Optional[str]) -> O
         if fp is None or fp.size <= 8:
             raise MarkersError("fpcalc couldn't fingerprint this audio")
         return Print(fp, 0.0, STEP, "chromaprint")
-    fp = own_fingerprint(pcm)
+    fp = own_fingerprint(pcm, cancel=cancel)
     if fp.size < 8:
         return None
     return Print(fp, 0.0, STEP, "soulsync")
@@ -475,7 +485,8 @@ def _print_payload(p: Optional[Print], *, body: bool = False) -> Optional[Dict[s
             "offset": p.offset}
 
 
-def run_markers(job: dict[str, Any], source: str) -> dict[str, Any]:
+def run_markers(job: dict[str, Any], source: str,
+                cancel: Optional[threading.Event] = None) -> dict[str, Any]:
     """the job's result payload: ``{markers: {duration, algo, prints,
     visual}}`` for the file at ``source`` (the input proxy's URL).
 
@@ -516,12 +527,14 @@ def run_markers(job: dict[str, Any], source: str) -> dict[str, Any]:
         # service.analyze computes prints only for non-movies; a movie
         # job is the visual scan alone, its prints all null
         head_len = min(duration, head_window(duration) + 150.0)
-        prints["head"] = fingerprint(decode(ffmpeg, source, 0.0, head_len), 0.0, algo, fpcalc)
+        prints["head"] = fingerprint(decode(ffmpeg, source, 0.0, head_len), 0.0, algo, fpcalc,
+                                     cancel=cancel)
         tail_len = min(420.0, duration * 0.25)
         t0 = max(0.0, duration - tail_len)
-        prints["tail"] = fingerprint(decode(ffmpeg, source, t0, tail_len), t0, algo, fpcalc)
+        prints["tail"] = fingerprint(decode(ffmpeg, source, t0, tail_len), t0, algo, fpcalc,
+                                     cancel=cancel)
         if recaps:
-            prints["body"] = recap_print(ffmpeg, source, algo, fpcalc)
+            prints["body"] = recap_print(ffmpeg, source, algo, fpcalc, cancel=cancel)
     visual = None
     span = min(900.0 if is_movie else 420.0, duration * 0.4)
     if span > 0:
