@@ -465,7 +465,11 @@ def _print_payload(p: Optional[Print], *, body: bool = False) -> Optional[Dict[s
     if p is None:
         return None
     if body:
-        return {"fp_b64": _b64(p.fp, "<u4")}
+        # the server's _validate_markers_result requires a numeric
+        # offset on *every* region, the body print included (its local
+        # Print carries offset 0.0) — dropping it here got every recaps
+        # result rejected by the real server
+        return {"fp_b64": _b64(p.fp, "<u4"), "offset": p.offset}
     return {"fp_b64": _b64(p.fp, "<u4"),
             "env_b64": _b64(p.env, "u1") if p.env is not None else None,
             "offset": p.offset}
@@ -477,10 +481,13 @@ def run_markers(job: dict[str, Any], source: str) -> dict[str, Any]:
 
     the window math is service.analyze's: head = 0..min(duration,
     head_window + 150s), tail = the last min(420s, 25%), body = the
-    whole file, only when the job asks for recaps. the job's
-    ``is_movie`` param (absent is an episode, as on the server) drives
-    the credits scan the way service.analyze's ``ctx.is_movie`` does:
-    its span and the flag handed to ``find_credits``."""
+    whole file, only when the job asks for recaps — and, exactly as
+    there, prints are computed only for non-movies (a movie job is the
+    visual scan alone) and a file under 60s (or of unprobeable length)
+    fails the job. the job's ``is_movie`` param (absent is an episode,
+    as on the server) drives the credits scan the way
+    service.analyze's ``ctx.is_movie`` does: its span and the flag
+    handed to ``find_credits``."""
     params = job.get("params") or {}
     is_movie = bool(params.get("is_movie"))
     algo = str(params.get("algo") or "soulsync")
@@ -497,14 +504,24 @@ def run_markers(job: dict[str, Any], source: str) -> dict[str, Any]:
     duration = probe_duration(_ffprobe_for(ffmpeg), source)
     if not duration:
         raise MarkersError("couldn't tell how long the file is")
+    if duration < 60.0:
+        # service.analyze refuses these too: under a minute there is
+        # nothing to fingerprint or scan, and the local path fails the
+        # job rather than storing prints of a fragment
+        raise MarkersError(
+            f"the file is too short for markers analysis ({duration:.1f}s; "
+            "the local path needs at least 60s)")
     prints: Dict[str, Optional[Print]] = {"head": None, "tail": None, "body": None}
-    head_len = min(duration, head_window(duration) + 150.0)
-    prints["head"] = fingerprint(decode(ffmpeg, source, 0.0, head_len), 0.0, algo, fpcalc)
-    tail_len = min(420.0, duration * 0.25)
-    t0 = max(0.0, duration - tail_len)
-    prints["tail"] = fingerprint(decode(ffmpeg, source, t0, tail_len), t0, algo, fpcalc)
-    if recaps:
-        prints["body"] = recap_print(ffmpeg, source, algo, fpcalc)
+    if not is_movie:
+        # service.analyze computes prints only for non-movies; a movie
+        # job is the visual scan alone, its prints all null
+        head_len = min(duration, head_window(duration) + 150.0)
+        prints["head"] = fingerprint(decode(ffmpeg, source, 0.0, head_len), 0.0, algo, fpcalc)
+        tail_len = min(420.0, duration * 0.25)
+        t0 = max(0.0, duration - tail_len)
+        prints["tail"] = fingerprint(decode(ffmpeg, source, t0, tail_len), t0, algo, fpcalc)
+        if recaps:
+            prints["body"] = recap_print(ffmpeg, source, algo, fpcalc)
     visual = None
     span = min(900.0 if is_movie else 420.0, duration * 0.4)
     if span > 0:

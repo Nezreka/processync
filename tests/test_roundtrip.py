@@ -66,6 +66,7 @@ class Stub:
         self.results: dict = {}
         self.fails: dict = {}
         self.files: dict = {}
+        self.invalid_results: list = []
 
     def verify(self, handler, body: bytes) -> bool:
         try:
@@ -131,7 +132,19 @@ class Stub:
                     return self._json(200, {})
                 if self.path.startswith("/api/workers/jobs/") and self.path.endswith("/result"):
                     job_id = self.path.split("/")[4]
-                    stub.results[job_id] = json.loads(body)
+                    payload = json.loads(body)
+                    # the real server's _validate_markers_result: every
+                    # non-null print region — head, tail *and* body —
+                    # must carry a numeric offset, or the result is
+                    # refused (400 here, like there)
+                    if isinstance(payload, dict) and isinstance(payload.get("markers"), dict):
+                        prints = payload["markers"].get("prints") or {}
+                        for region in prints.values():
+                            if region is not None and not isinstance(
+                                    region.get("offset"), (int, float)):
+                                stub.invalid_results.append(payload)
+                                return self._json(400, {"error": "print region has no offset"})
+                    stub.results[job_id] = payload
                     if job_id == "job-1":
                         stub.result = stub.results[job_id]
                     return self._json(200, {})
@@ -283,7 +296,9 @@ def test_loudness_round_trip(stub, tmp_path):
 
 @needs_ffmpeg
 def test_markers_round_trip(stub, tmp_path):
-    media = _make_mp4(tmp_path / "ep.mp4", seconds=20)
+    # ≥60s of media: the handler mirrors service.analyze's duration
+    # floor and refuses anything shorter (see the floor test below)
+    media = _make_mp4(tmp_path / "ep.mp4", seconds=65)
     _queue(stub, "job-mark", "markers", media,
            {"media_file_id": 33}, {"algo": "soulsync", "recaps": False, "analyzer_version": 1})
     runner, _ = _runner(stub, tmp_path)
@@ -291,7 +306,7 @@ def test_markers_round_trip(stub, tmp_path):
     assert stub.fails == {}
     markers = stub.results["job-mark"]["markers"]
     assert markers["algo"] == "soulsync"
-    assert markers["duration"] == pytest.approx(20.0, abs=1.0)
+    assert markers["duration"] == pytest.approx(65.0, abs=1.0)
     head = markers["prints"]["head"]
     assert head is not None and head["offset"] == 0.0
     assert len(base64.b64decode(head["fp_b64"])) > 8 * 4
@@ -299,6 +314,50 @@ def test_markers_round_trip(stub, tmp_path):
     assert markers["prints"]["tail"] is not None
     assert markers["prints"]["body"] is None     # recaps off
     assert "visual" in markers                   # a dict, or None for this picture
+    # value-level, not shape-level: the head print the server got is
+    # the fingerprint the handler's own fingerprint function computes
+    # over this media's decoded PCM — a garbage-print regression (a
+    # blob of the right shape full of noise) fails here
+    duration = markers_runner.probe_duration(
+        markers_runner._ffprobe_for(FFMPEG), str(tmp_path / "ep.mp4"))
+    head_len = min(duration, markers_runner.head_window(duration) + 150.0)
+    pcm = markers_runner.decode(FFMPEG, str(tmp_path / "ep.mp4"), 0.0, head_len)
+    expected = markers_runner.fingerprint(pcm, 0.0, "soulsync", None)
+    assert expected is not None
+    assert base64.b64decode(head["fp_b64"]) == expected.fp.astype("<u4").tobytes()
+    assert base64.b64decode(head["env_b64"]) == expected.env.astype("u1").tobytes()
+
+
+@needs_ffmpeg
+def test_markers_recaps_round_trip(stub, tmp_path):
+    """a recaps job end to end: the stub enforces the real server's
+    rule (a numeric offset on every region, body included), and the
+    body print that lands is the whole-soundtrack fingerprint."""
+    media = _make_mp4(tmp_path / "ep.mp4", seconds=65)
+    _queue(stub, "job-recap", "markers", media,
+           {"media_file_id": 33}, {"algo": "soulsync", "recaps": True, "analyzer_version": 1})
+    runner, _ = _runner(stub, tmp_path)
+    assert runner.run_once() is True
+    assert stub.invalid_results == []            # the server-shaped stub took it
+    assert stub.fails == {}
+    markers = stub.results["job-recap"]["markers"]
+    body = markers["prints"]["body"]
+    assert body is not None
+    assert body["offset"] == 0.0                 # the local body Print's offset
+    pcm = markers_runner.decode(FFMPEG, str(tmp_path / "ep.mp4"), 0.0, None)
+    expected_fp = markers_runner.own_fingerprint(pcm)
+    assert base64.b64decode(body["fp_b64"]) == expected_fp.astype("<u4").tobytes()
+
+
+@needs_ffmpeg
+def test_markers_under_a_minute_fails_the_job(stub, tmp_path):
+    media = _make_mp4(tmp_path / "ep.mp4", seconds=20)
+    _queue(stub, "job-short", "markers", media,
+           {"media_file_id": 33}, {"algo": "soulsync", "recaps": False})
+    runner, _ = _runner(stub, tmp_path)
+    assert runner.run_once() is True
+    assert "job-short" not in stub.results
+    assert "too short" in stub.fails["job-short"]["error"]
 
 
 @needs_ffmpeg
@@ -404,10 +463,12 @@ def _run_markers_capturing_visual(monkeypatch, params):
     window (the scan call) and the flag find_credits is handed."""
     scans = []
     credits_flags = []
+    fingerprint_calls = []
     monkeypatch.setattr(markers_runner, "ffmpeg_path", lambda: "ffmpeg")
     monkeypatch.setattr(markers_runner, "probe_duration", lambda ffprobe, source: 2000.0)
     monkeypatch.setattr(markers_runner, "decode", lambda *args, **kwargs: object())
-    monkeypatch.setattr(markers_runner, "fingerprint", lambda *args, **kwargs: None)
+    monkeypatch.setattr(markers_runner, "fingerprint",
+                        lambda *args, **kwargs: fingerprint_calls.append(1) or None)
 
     def fake_scan(ffmpeg, source, start, length, keyframes_only=True, timeout=900):
         scans.append((start, length, keyframes_only))
@@ -420,28 +481,35 @@ def _run_markers_capturing_visual(monkeypatch, params):
     monkeypatch.setattr(markers_runner, "scan", fake_scan)
     monkeypatch.setattr(markers_runner, "find_credits", fake_find_credits)
     result = markers_runner.run_markers({"params": params}, "proxy://source")
-    return scans, credits_flags, result
+    return scans, credits_flags, result, fingerprint_calls
 
 
 def test_markers_movie_job_uses_the_movie_span_and_flag(monkeypatch):
-    scans, credits_flags, result = _run_markers_capturing_visual(
-        monkeypatch, {"algo": "soulsync", "recaps": False, "is_movie": True})
+    scans, credits_flags, result, fingerprint_calls = _run_markers_capturing_visual(
+        monkeypatch, {"algo": "soulsync", "recaps": True, "is_movie": True})
     # a movie's credits scan spans min(900s, 2000 * 0.4) = 800s
     assert scans == [(1200.0, 805.0, True)]
     assert credits_flags == [True]
     assert result["markers"]["duration"] == 2000.0
     assert result["markers"]["visual"] is None
+    # service.analyze computes prints only for non-movies: a movie job
+    # is the visual scan alone, every print null, none even attempted —
+    # the recaps body print included
+    assert fingerprint_calls == []
+    assert result["markers"]["prints"] == {"head": None, "tail": None, "body": None}
+    assert result["markers"]["algo"] is None
 
 
 def test_markers_episode_default_uses_the_episode_span_and_flag(monkeypatch):
     # no is_movie in the params: the episode shape, exactly as before
-    scans, credits_flags, result = _run_markers_capturing_visual(
+    scans, credits_flags, result, fingerprint_calls = _run_markers_capturing_visual(
         monkeypatch, {"algo": "soulsync", "recaps": False})
     # an episode's credits scan spans min(420s, 2000 * 0.4) = 420s
     assert scans == [(1580.0, 425.0, True)]
     assert credits_flags == [False]
     assert result["markers"]["duration"] == 2000.0
     assert result["markers"]["visual"] is None
+    assert len(fingerprint_calls) == 2           # head + tail, as before
 
 
 @pytest.mark.skipif(shutil.which("fpcalc"), reason="fpcalc is installed here")
