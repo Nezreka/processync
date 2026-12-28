@@ -5,9 +5,34 @@ A companion worker for [SoulSync](https://github.com/Nezreka/SoulSync).
 A household running SoulSync usually has other computers sitting idle —
 a kid's PC after bedtime, a laptop on the charger. Processync runs on
 those machines. It pairs to your SoulSync server once, and whenever its
-machine is idle it takes heavy background work off the server's hands:
-**song analysis** today (BPM, key, waveform, mix points and the sonic
-fingerprint), more job types as they land.
+machine is idle it takes heavy background work off the server's hands.
+
+## Job types
+
+- **song analysis** — BPM, key, waveform, mix points and the sonic
+  fingerprint of a track;
+- **loudness** — a track's integrated loudness and true peak (ffmpeg's
+  ebur128, the measurement SoulSync's ReplayGain is derived from; the
+  server works out the gains);
+- **markers** — audio fingerprints (head, tail, and the whole track
+  when a job asks for recaps) plus the credits scan of the picture, for
+  intro / recap / credits detection;
+- **thumbnails** — the seek-preview sheets (one 320-wide picture every
+  10 seconds, tiled 10×10), uploaded sheet by sheet.
+
+Analysis and loudness pull the file to a temp file (audio is small).
+Markers and thumbnails never hold the file at all: ffmpeg reads it
+through a short-lived loopback proxy the worker runs for that one job,
+which fetches the bytes (range by range, as ffmpeg asks) from the
+paired server.
+
+Markers jobs come in two fingerprint flavours. The built-in `soulsync`
+algorithm needs nothing extra. A job that asks for `chromaprint` only
+goes to workers that have **fpcalc** installed (the worker reports
+whether it has one in its capabilities); a worker without fpcalc asked
+for chromaprint anyway fails the job fast rather than quietly
+substituting the other algorithm — fingerprints only ever compare
+against the same algorithm.
 
 The server stays the only brain. A worker claims one job at a time,
 pulls the bytes it needs from the server, does the math, and hands the
@@ -28,7 +53,8 @@ A worker is a good guest on its own machine:
 
 ## Install
 
-Processync needs Python 3.11+ and `ffmpeg` on the PATH.
+Processync needs Python 3.11+ and `ffmpeg` on the PATH. `fpcalc`
+(chromaprint) is optional — see the markers note under Job types.
 
 ### Any OS (Windows, macOS, Linux)
 
@@ -136,7 +162,10 @@ Song analysis is SoulSync's own code, mirrored into
 `processync/analysis/` from the SoulSync repo — see
 `processync/analysis/PROVENANCE.md` for the source commit and the
 refresh rule. It runs in a child process over a line protocol, so a
-crash, a hang, or a yield costs one song, never the worker.
+crash, a hang, or a yield costs one song, never the worker. The
+loudness, markers and thumbnails handlers are likewise SoulSync's own
+code (same provenance file), run as tracked ffmpeg subprocesses the
+local governor can kill mid-job when the machine is wanted back.
 
 ## Development
 

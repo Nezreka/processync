@@ -42,6 +42,32 @@ SoulSync first; this folder is refreshed from it.
   SoulSync asks the player transcoder. Here: `$PROCESSYNC_FFMPEG`, else
   `ffmpeg` on the PATH.
 
+## Phase 2 handlers (2026-12-28)
+
+The loudness, markers and thumbnails handlers are also copies of
+SoulSync's own code, kept beside (not inside) the analysis mirror
+because they are job handlers, not analysis: they live at
+`processync/loudness_runner.py`, `processync/markers_runner.py` and
+`processync/thumbs_runner.py`. Source: SoulSync dev snapshot
+`73c468ed` (the `processync-p2-server` snapshot these were copied from).
+
+| Here | From SoulSync | Adaptations |
+|---|---|---|
+| `loudness_runner.py`: `measure_loudness`, `_parse_ebur128`, `_low_priority_prefix` | `core/replaygain.py` | the background-governor run (`_background_run`) is replaced by the worker's tracked runner (`processync/procutil.py`), so the local governor can kill ffmpeg on a yield; the result keeps only `integrated_lufs` / `true_peak_db` (the server derives the gains) |
+| `markers_runner.py`: fingerprint + envelope code | `core/video/markers/audio.py` | `bg_run` → the tracked runner; `fingerprint()` takes the job's algorithm and never falls back from chromaprint to the built-in one (a failed chromaprint is a failed job); `recap_print` decodes the whole soundtrack in memory instead of streaming it through a pipe (same fingerprint math, same fingerprint); the matcher half of the file (candidate shifts, runs, refine) is the server's alone and was not copied |
+| `markers_runner.py`: `Frame`, `scan`, `blocks`, `find_credits`, `sharpen` | `core/video/markers/visual.py` | `bg_run` → the tracked runner; `features()` renamed `frame_features()` (it collided with nothing here, the rename just keeps the handler's namespace flat) |
+| `markers_runner.py`: `head_window` | `core/video/markers/edl.py` | verbatim |
+| `markers_runner.py`: `probe_duration`, the analyze window math | `core/video/markers/service.py` | the source is the input proxy's URL, not a local path or a media-server stream; the job doc carries no movie/episode flag, so the credits scan uses the episode span and thresholds; the server's 60 s minimum length is not re-imposed (the server validates the result) |
+| `markers_runner.py`: `_ffprobe_for` | `core/player/transcode.py` (`ffprobe_for`) | verbatim |
+| `thumbs_runner.py`: `_filters` | `core/player/chapter_thumbs.py` | a `width` parameter (the job's params carry it; the original reads its module constant, which is the same 320 the server sends) |
+| `thumbs_runner.py`: `_has_filter`, `_can_tonemap` | `core/player/transcode.py` (`has_filter`, `can_tonemap`) | verbatim, cache globals renamed |
+| `thumbs_runner.py`: `command`, `generate` | `core/video/preview_thumbs.py` | no destination folder / placement / swap-in (the server places the sheets it receives); geometry from the job's params; the run goes through the tracked runner; sheets are returned as paths for upload instead of being renamed into a `.trickplay` folder |
+
+New in Phase 2 (written for Processync, not copied):
+
+- `processync/procutil.py` — the tracked subprocess runner the three
+  handlers share; `kill_all()` is their `kill_current()`.
+
 ## Adaptations in the copies
 
 Imports of SoulSync modules that were copied here were repointed from
