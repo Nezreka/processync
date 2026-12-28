@@ -13,9 +13,12 @@ import base64
 import hashlib
 import json
 import math
+import shutil
 import struct
+import subprocess
 import threading
 import time
+import urllib.request
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,12 +26,12 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from processync import cli, config as config_mod
+from processync import cli, config as config_mod, loudness_runner, markers_runner
 from processync.analysis import isolated
 from processync.client import ServerClient
 from processync.governor import LocalGovernor
 from processync.identity import b64url_decode, canonical_request_string, load_or_create_identity
-from processync.runner import Runner, WorkerState
+from processync.runner import JOB_TYPES, Runner, WorkerState, capabilities
 
 isolated.NEEDS_MB = 64
 
@@ -55,6 +58,14 @@ class Stub:
         self.fail = None
         self.heartbeats = 0
         self.job_given = False
+        # the phase-2 job types: tests queue job docs here, and the
+        # stub serves `media` as every queued job's input (with Range
+        # support, the way the server's send_file honours ranges)
+        self.pending_jobs: list = []
+        self.media: bytes = b""
+        self.results: dict = {}
+        self.fails: dict = {}
+        self.files: dict = {}
 
     def verify(self, handler, body: bytes) -> bool:
         try:
@@ -99,6 +110,8 @@ class Stub:
                     stub.heartbeats += 1
                     return self._json(200, {"enabled": True, "server_time": time.time()})
                 if self.path == "/api/workers/jobs/claim":
+                    if stub.pending_jobs:
+                        return self._json(200, stub.pending_jobs.pop(0))
                     if stub.job_given:
                         return self._json(204, None)
                     stub.job_given = True
@@ -110,13 +123,23 @@ class Stub:
                                   "size_bytes": len(stub.wav)},
                         "params": {"feature_version": 3},
                     })
-                if self.path == "/api/workers/jobs/job-1/heartbeat":
+                if self.path.startswith("/api/workers/jobs/") and self.path.endswith("/heartbeat"):
                     return self._json(200, {})
-                if self.path == "/api/workers/jobs/job-1/result":
-                    stub.result = json.loads(body)
+                if self.path.startswith("/api/workers/jobs/") and "/result-file/" in self.path:
+                    name = self.path.rsplit("/", 1)[1]
+                    stub.files[name] = body
                     return self._json(200, {})
-                if self.path == "/api/workers/jobs/job-1/fail":
-                    stub.fail = json.loads(body)
+                if self.path.startswith("/api/workers/jobs/") and self.path.endswith("/result"):
+                    job_id = self.path.split("/")[4]
+                    stub.results[job_id] = json.loads(body)
+                    if job_id == "job-1":
+                        stub.result = stub.results[job_id]
+                    return self._json(200, {})
+                if self.path.startswith("/api/workers/jobs/") and self.path.endswith("/fail"):
+                    job_id = self.path.split("/")[4]
+                    stub.fails[job_id] = json.loads(body)
+                    if job_id == "job-1":
+                        stub.fail = stub.fails[job_id]
                     return self._json(200, {})
                 return self._json(404, {"error": "no such route"})
 
@@ -125,14 +148,31 @@ class Stub:
                     if not stub.verify(self, b""):
                         return self._json(403, {"error": "bad signature"})
                     return self._json(200, {"status": "approved"})
-                if self.path == "/api/workers/jobs/job-1/input":
+                if self.path.startswith("/api/workers/jobs/") and self.path.endswith("/input"):
                     if not stub.verify(self, b""):
                         return self._json(403, {"error": "bad signature"})
+                    data = stub.media if stub.media else stub.wav
+                    range_header = self.headers.get("Range")
+                    if range_header and range_header.startswith("bytes="):
+                        spec = range_header[6:].split(",", 1)[0]
+                        start_s, _, end_s = spec.partition("-")
+                        start = int(start_s) if start_s else 0
+                        end = int(end_s) if end_s else len(data) - 1
+                        end = min(end, len(data) - 1)
+                        chunk = data[start:end + 1]
+                        self.send_response(206)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                        self.send_header("Content-Length", str(len(chunk)))
+                        self.end_headers()
+                        return self.wfile.write(chunk)
                     self.send_response(200)
-                    self.send_header("Content-Type", "audio/wav")
-                    self.send_header("Content-Length", str(len(stub.wav)))
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
-                    return self.wfile.write(stub.wav)
+                    return self.wfile.write(data)
                 return self._json(404, {"error": "no such route"})
 
         return Handler
@@ -182,6 +222,190 @@ def test_analysis_round_trip(stub, tmp_path):
     blob = base64.b64decode(stub.result["embedding_b64"])
     assert len(blob) == len(analysis["features"]) * 4
     assert state.snapshot()["completed"] == 1
+
+
+# ── phase 2: loudness, markers, thumbnails ──────────────────────────────
+
+FFMPEG = shutil.which("ffmpeg")
+needs_ffmpeg = pytest.mark.skipif(not FFMPEG, reason="ffmpeg not on PATH")
+
+
+def _make_mp4(path: Path, seconds: int = 20) -> bytes:
+    subprocess.run(
+        [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", f"testsrc=duration={seconds}:size=320x240:rate=10",
+         "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+         "-shortest", "-c:v", "mpeg4", "-c:a", "aac", str(path)],
+        check=True, capture_output=True, timeout=120)
+    return path.read_bytes()
+
+
+def _runner(stub, tmp_path):
+    home = tmp_path / "home"
+    identity = load_or_create_identity(home)
+    client = ServerClient(stub.url, identity)
+    governor = LocalGovernor(home, dict(config_mod.DEFAULTS),
+                             idle_fn=lambda: 3600.0, cpu_fn=lambda: 1.0,
+                             battery_fn=lambda: False)
+    return Runner(client, governor, dict(config_mod.DEFAULTS), WorkerState()), client
+
+
+def _queue(stub, job_id, job_type, media, item, params):
+    stub.media = media
+    stub.pending_jobs.append({
+        "job_id": job_id, "type": job_type, "version": 1, "lease_seconds": 600,
+        "item": item,
+        "input": {"url": f"/api/workers/jobs/{job_id}/input", "size_bytes": len(media)},
+        "params": params,
+    })
+
+
+@needs_ffmpeg
+def test_loudness_round_trip(stub, tmp_path):
+    wav = _sine_wav(tmp_path / "song.wav", seconds=4.0)
+    _queue(stub, "job-loud", "loudness", wav,
+           {"file_id": 11, "track_id": 22}, {"analyzer_version": 1})
+    runner, _ = _runner(stub, tmp_path)
+    assert runner.run_once() is True
+    assert stub.fails == {}
+    result = stub.results["job-loud"]["loudness"]
+    assert result["analyzer_version"] == 1
+    # sane against a local ffmpeg ebur128 run on the same bytes
+    raw = subprocess.run(
+        [FFMPEG, "-nostdin", "-hide_banner", "-v", "info", "-threads", "1",
+         "-i", str(tmp_path / "song.wav"), "-vn", "-sn", "-dn",
+         "-filter:a", "ebur128=peak=true", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=60)
+    expected = loudness_runner._parse_ebur128(raw.stderr)
+    assert result["integrated_lufs"] == pytest.approx(expected["integrated_lufs"], abs=0.5)
+    assert result["true_peak_db"] == pytest.approx(expected["true_peak_db"], abs=0.5)
+
+
+@needs_ffmpeg
+def test_markers_round_trip(stub, tmp_path):
+    media = _make_mp4(tmp_path / "ep.mp4", seconds=20)
+    _queue(stub, "job-mark", "markers", media,
+           {"media_file_id": 33}, {"algo": "soulsync", "recaps": False, "analyzer_version": 1})
+    runner, _ = _runner(stub, tmp_path)
+    assert runner.run_once() is True
+    assert stub.fails == {}
+    markers = stub.results["job-mark"]["markers"]
+    assert markers["algo"] == "soulsync"
+    assert markers["duration"] == pytest.approx(20.0, abs=1.0)
+    head = markers["prints"]["head"]
+    assert head is not None and head["offset"] == 0.0
+    assert len(base64.b64decode(head["fp_b64"])) > 8 * 4
+    assert len(base64.b64decode(head["env_b64"])) > 0
+    assert markers["prints"]["tail"] is not None
+    assert markers["prints"]["body"] is None     # recaps off
+    assert "visual" in markers                   # a dict, or None for this picture
+
+
+@needs_ffmpeg
+def test_thumbnails_round_trip(stub, tmp_path):
+    media = _make_mp4(tmp_path / "ep.mp4", seconds=20)
+    _queue(stub, "job-thumbs", "thumbnails", media,
+           {"media_file_id": 33},
+           {"duration_s": 20.0, "hdr": False, "width": 320, "cols": 10, "rows": 10, "interval_s": 10})
+    runner, _ = _runner(stub, tmp_path)
+    assert runner.run_once() is True
+    assert stub.fails == {}
+    thumbs = stub.results["job-thumbs"]["thumbnails"]
+    assert thumbs["duration_s"] == 20.0
+    assert thumbs["sheets"], "at least one sheet"
+    total = 0
+    for sheet in thumbs["sheets"]:
+        assert sheet["name"].endswith(".jpg")
+        uploaded = stub.files[sheet["name"]]
+        assert len(uploaded) == sheet["size_bytes"]
+        assert hashlib.sha256(uploaded).hexdigest() == sheet["sha256"]
+        total += sheet["size_bytes"]
+    assert thumbs["total_bytes"] == total
+
+
+def test_unknown_job_type_fails_cleanly(stub, tmp_path):
+    _queue(stub, "job-bogus", "bogus", b"bytes", {"media_file_id": 1}, {})
+    runner, _ = _runner(stub, tmp_path)
+    runner.run_job(stub.pending_jobs[0])
+    assert "unknown job type" in stub.fails["job-bogus"]["error"]
+    assert runner.state.snapshot()["mode"] == "idle"
+
+
+def test_proxy_range_and_plain_get(stub, tmp_path):
+    media = bytes(range(256)) * 64
+    job = {"job_id": "job-range",
+           "input": {"url": "/api/workers/jobs/job-range/input", "size_bytes": len(media)}}
+    stub.media = media
+    _, client = _runner(stub, tmp_path)
+    assert client.fetch_range(job, 100, 199) == media[100:200]
+    assert client.fetch_range(job, 1000) == media[1000:]
+    with client.input_proxy(job) as url:
+        req = urllib.request.Request(url, headers={"Range": "bytes=10-19"})
+        with urllib.request.urlopen(req, timeout=10) as res:
+            assert res.status == 206
+            assert res.read() == media[10:20]
+        with urllib.request.urlopen(url, timeout=10) as res:
+            assert res.read() == media
+        # a path without the token is refused
+        bad = url.rsplit("/", 2)[0] + "/nope/input"
+        with pytest.raises(Exception):  # noqa: B017, PT011 - any refusal status
+            urllib.request.urlopen(bad, timeout=10)
+
+
+def test_capabilities_report_fpcalc_and_all_job_types():
+    caps = capabilities()
+    assert caps["fpcalc"] == (shutil.which("fpcalc") is not None)
+    assert caps["job_types"] == JOB_TYPES == ["analysis", "loudness", "markers", "thumbnails"]
+
+
+# ── handler units ───────────────────────────────────────────────────────
+
+_SUMMARY = """[Parsed_ebur128_0 @ 0x1] t: 0.5  I: -70.0 LUFS  Peak: -40.0 dBFS
+[Parsed_ebur128_0 @ 0x1] Summary:
+
+  Integrated loudness:
+    I:         -14.3 LUFS
+    Threshold: -24.6 LUFS
+
+  Loudness range:
+    LRA:         4.2 LU
+    Threshold: -34.6 LUFS
+    LRA low:   -17.0 LUFS
+    LRA high:  -11.5 LUFS
+
+  True peak:
+    Peak:        -0.4 dBFS
+"""
+
+
+def test_ebur128_summary_parsing_uses_the_final_block():
+    parsed = loudness_runner._parse_ebur128(_SUMMARY)
+    assert parsed["integrated_lufs"] == pytest.approx(-14.3)
+    assert parsed["true_peak_db"] == pytest.approx(-0.4)
+    assert parsed["lra"] == pytest.approx(4.2)
+    assert loudness_runner._parse_ebur128("no loudness here") is None
+
+
+@needs_ffmpeg
+def test_loudness_silence_is_rejected(tmp_path):
+    silent = tmp_path / "silent.wav"
+    with wave.open(str(silent), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(22050)
+        w.writeframes(b"\x00\x00" * 22050 * 2)
+    with pytest.raises(Exception, match="silent"):
+        loudness_runner.measure_loudness(str(silent))
+
+
+@pytest.mark.skipif(shutil.which("fpcalc"), reason="fpcalc is installed here")
+@needs_ffmpeg
+def test_markers_chromaprint_without_fpcalc_fails_fast(tmp_path):
+    media = _make_mp4(tmp_path / "ep.mp4", seconds=5)
+    job = {"job_id": "job-fp", "params": {"algo": "chromaprint", "recaps": False}}
+    with pytest.raises(markers_runner.MarkersError, match="fpcalc"):
+        markers_runner.run_markers(job, str(tmp_path / "ep.mp4"))
+    assert media  # the file was only the handler's source, never touched
 
 
 def test_disabled_worker_claims_nothing(stub, tmp_path, monkeypatch):
