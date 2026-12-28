@@ -31,6 +31,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -223,23 +224,131 @@ def fingerprint(pcm: np.ndarray, offset: float, algo: str,
     return Print(fp, offset, STEP, "soulsync", env)
 
 
+_PCM_BLOCK_SAMPLES = 262144     # 0.5 MB of s16le per streamed block
+
+
+def _pcm_blocks(ffmpeg: str, source: str, cancel: Optional[threading.Event] = None,
+                stats: Optional[Dict[str, int]] = None):
+    """the decode of the whole soundtrack, streamed: yields mono pcm
+    blocks of at most ``_PCM_BLOCK_SAMPLES`` samples, the way the
+    server's ``audio._pcm_blocks`` streams its decode through a pipe —
+    a whole episode never sits in memory (the whole-file decode this
+    replaces peaked past 500 MB on a 3h soundtrack: the pcm bytes, the
+    ndarray and the chromaprint copy all at once). the decode process
+    is registered with the tracker, so a yield's kill ends it, and the
+    cancellation flag is polled between blocks. ``stats["samples"]``
+    counts what was yielded."""
+    cmd = _decode_command(ffmpeg, source, 0.0, None, RATE)
+    proc = subprocess.Popen(  # noqa: S603 - our own argv, no shell
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    _tracker.register(proc)
+    leftover = b""
+    total = 0
+    deadline = time.monotonic() + 3600.0     # decode()'s old timeout, kept
+    try:
+        while True:
+            check_cancelled(cancel)
+            if time.monotonic() > deadline:
+                raise RuntimeError("ffmpeg took too long decoding the soundtrack")
+            raw = proc.stdout.read(_PCM_BLOCK_SAMPLES * 2) if proc.stdout else b""
+            if not raw:
+                break
+            raw = leftover + raw
+            even = len(raw) // 2 * 2
+            leftover = raw[even:]
+            if even:
+                block = np.frombuffer(raw[:even], dtype="<i2").copy()
+                total += block.size
+                if stats is not None:
+                    stats["samples"] = total
+                yield block
+    except BaseException:
+        proc.kill()
+        raise
+    finally:
+        _tracker.unregister(proc)
+    err = proc.stderr.read() if proc.stderr else b""
+    if proc.wait() != 0 and total == 0:
+        raise RuntimeError((err or b"").decode("utf-8", "replace")[-300:] or "ffmpeg failed")
+
+
+def _fingerprint_segments(blocks, cancel: Optional[threading.Event] = None):
+    """re-cut streamed pcm blocks into own_fingerprint's segments:
+    a segment of ``_FRAME + 511 * HOP`` samples starting every
+    ``512 * HOP``, exactly the slices the whole-file path hands
+    ``_from_blocks`` — so the streamed fingerprint is the whole-file
+    fingerprint, value for value. only one segment and one block are
+    ever held."""
+    width = _FRAME + 511 * HOP
+    step = 512 * HOP
+    buf = np.zeros(0, dtype="<i2")
+    for block in blocks:
+        check_cancelled(cancel)
+        buf = np.concatenate([buf, block]) if buf.size else block
+        while buf.size >= width:
+            yield buf[:width]
+            buf = buf[step:]
+    if buf.size:
+        yield buf
+
+
+def _recap_chromaprint(ffmpeg: str, source: str, fpcalc: Optional[str],
+                       cancel: Optional[threading.Event] = None) -> Optional[Print]:
+    """the chromaprint body print, streamed: the decode's blocks are
+    fed to fpcalc's stdin as they arrive, so neither the pcm nor a
+    copy of it is ever held whole. fpcalc's -length is a cap, so it is
+    given the probed duration with margin (the whole-file path sized
+    it from the pcm it held)."""
+    if not fpcalc:
+        raise MarkersError("fpcalc couldn't fingerprint this audio")
+    duration = probe_duration(_ffprobe_for(ffmpeg), source)
+    seconds = int(duration) + 5 if duration else 36000
+    cmd = low_priority() + [fpcalc, "-raw", "-rate", str(RATE), "-channels", "1",
+                            "-format", "s16le", "-length", str(seconds), "-"]
+    proc = subprocess.Popen(  # noqa: S603 - our own argv, no shell
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _tracker.register(proc)
+    stats: Dict[str, int] = {}
+    try:
+        for block in _pcm_blocks(ffmpeg, source, cancel=cancel, stats=stats):
+            check_cancelled(cancel)
+            proc.stdin.write(block.astype("<i2", copy=False).tobytes())
+        proc.stdin.close()
+        out = proc.stdout.read() if proc.stdout else b""
+        proc.wait()
+    except OSError as exc:      # fpcalc died mid-feed (a broken pipe)
+        proc.kill()
+        raise MarkersError("fpcalc couldn't fingerprint this audio") from exc
+    except BaseException:
+        proc.kill()
+        raise
+    finally:
+        _tracker.unregister(proc)
+    if stats.get("samples", 0) < RATE * 3:
+        return None
+    fp = _parse_chromaprint(out)
+    if fp is None or fp.size <= 8:
+        raise MarkersError("fpcalc couldn't fingerprint this audio")
+    return Print(fp, 0.0, STEP, "chromaprint")
+
+
 def recap_print(ffmpeg: str, source: str, algo: str, fpcalc: Optional[str],
                 cancel: Optional[threading.Event] = None) -> Optional[Print]:
     """the whole soundtrack's fingerprint, for recaps. no envelope.
 
-    adaptation: the server streams the decode through a pipe so a whole
-    episode never sits in memory; the worker decodes it whole instead —
-    the fingerprint math (and so the fingerprint) is the server's own
-    either way, and a yield still kills the decode."""
-    pcm = decode(ffmpeg, source, 0.0, None, timeout=3600)
-    if pcm.size < RATE * 3:
-        return None
+    the decode is streamed in blocks (``_pcm_blocks``, the server's
+    own shape), so peak memory is a block and a fingerprint segment
+    however long the soundtrack runs; the fingerprint math — and so
+    the fingerprint — is the whole-file path's, value for value."""
     if algo == "chromaprint":
-        fp = chromaprint(fpcalc, pcm) if fpcalc else None
-        if fp is None or fp.size <= 8:
-            raise MarkersError("fpcalc couldn't fingerprint this audio")
-        return Print(fp, 0.0, STEP, "chromaprint")
-    fp = own_fingerprint(pcm, cancel=cancel)
+        return _recap_chromaprint(ffmpeg, source, fpcalc, cancel=cancel)
+    stats: Dict[str, int] = {}
+    fp = _from_blocks(
+        _fingerprint_segments(_pcm_blocks(ffmpeg, source, cancel=cancel, stats=stats),
+                              cancel=cancel),
+        RATE, cancel=cancel)
+    if stats.get("samples", 0) < RATE * 3:
+        return None
     if fp.size < 8:
         return None
     return Print(fp, 0.0, STEP, "soulsync")

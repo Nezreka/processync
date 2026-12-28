@@ -38,6 +38,17 @@ class ProcessTracker:
         self._lock = threading.Lock()
         self._procs: set[subprocess.Popen] = set()
 
+    def register(self, proc: subprocess.Popen) -> None:
+        """track a process the caller runs itself (a streaming decode
+        read block by block, an fpcalc being fed) so kill_all() ends
+        it on a yield like any other."""
+        with self._lock:
+            self._procs.add(proc)
+
+    def unregister(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
     def run(self, cmd: list, *, timeout: Optional[float] = None,
             input_data: Optional[bytes] = None) -> subprocess.CompletedProcess:
         """run ``cmd`` to completion, captured. raises TimeoutExpired

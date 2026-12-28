@@ -23,6 +23,7 @@ import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import numpy as np
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -347,6 +348,25 @@ def test_markers_recaps_round_trip(stub, tmp_path):
     pcm = markers_runner.decode(FFMPEG, str(tmp_path / "ep.mp4"), 0.0, None)
     expected_fp = markers_runner.own_fingerprint(pcm)
     assert base64.b64decode(body["fp_b64"]) == expected_fp.astype("<u4").tobytes()
+
+
+@needs_ffmpeg
+def test_recap_print_streams_and_matches_the_whole_file_value(tmp_path):
+    """the recap path streams the decode in bounded blocks (it used to
+    hold the whole soundtrack: pcm bytes + ndarray + a chromaprint
+    copy, >500 MB peak on a 3h file) — and the streamed fingerprint is
+    the whole-file fingerprint, value for value."""
+    path = tmp_path / "ep.mp4"
+    _make_mp4(path, seconds=65)
+    blocks = list(markers_runner._pcm_blocks(FFMPEG, str(path)))
+    assert len(blocks) > 1
+    assert all(b.size <= markers_runner._PCM_BLOCK_SAMPLES for b in blocks)
+    streamed = markers_runner.recap_print(FFMPEG, str(path), "soulsync", None)
+    whole = markers_runner.own_fingerprint(
+        markers_runner.decode(FFMPEG, str(path), 0.0, None))
+    assert streamed is not None
+    assert np.array_equal(streamed.fp, whole)
+    assert streamed.offset == 0.0 and streamed.algo == "soulsync"
 
 
 @needs_ffmpeg
