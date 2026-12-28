@@ -18,11 +18,18 @@ headers in tow.
 
 from __future__ import annotations
 
+import hashlib
+import http.client
 import json
+import re
+import secrets
 import shutil
+import threading
 import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Optional
+from typing import Any, BinaryIO, Callable, Iterator, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -235,12 +242,184 @@ class ServerClient:
             raise ClientError(f"the job's input arrived short: {written} of {expected} bytes")
         return written
 
-    def post_result(self, job_id: str, *, analysis: dict[str, Any], embedding_b64: str) -> None:
+    def post_result_payload(self, job_id: str, payload: dict[str, Any]) -> None:
+        """POST an arbitrary result payload dict as the job's result —
+        the shape each job type's own section of the protocol defines."""
         status, _ = self.request_json("POST", f"/api/workers/jobs/{job_id}/result",
-                                      {"analysis": analysis, "embedding_b64": embedding_b64},
-                                      timeout=120.0)
+                                      payload, timeout=120.0)
         if status != 200:
             raise ClientError(f"the result was refused (status {status})", status=status)
+
+    def post_result(self, job_id: str, *, analysis: dict[str, Any], embedding_b64: str) -> None:
+        self.post_result_payload(job_id, {"analysis": analysis, "embedding_b64": embedding_b64})
+
+    # ── result files (thumbnails sheets) ────────────────────────────────
+
+    def upload_result_file(self, job_id: str, name: str, path: Path) -> None:
+        """POST /api/workers/jobs/<id>/result-file/<name> with the file
+        itself as the raw signed request body (no JSON, no multipart),
+        streamed off disk in chunks. the signature is over the file's
+        SHA-256, hashed in a first pass so the body never has to sit in
+        memory whole."""
+        if not re.fullmatch(r"\d+\.jpg", name):
+            raise ClientError(f"a result file name must look like 0.jpg: {name!r}")
+        path = Path(path)
+        size = path.stat().st_size
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 256), b""):
+                digest.update(chunk)
+        route = f"/api/workers/jobs/{job_id}/result-file/{name}"
+        url = self.base_url + route
+        self._check_origin(url)
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        canonical = "\n".join(("POST", route, timestamp, nonce, digest.hexdigest()))
+        headers = {
+            "Content-Type": "image/jpeg",
+            "Content-Length": str(size),
+            "X-Worker-Id": self.identity.lookup_id,
+            "X-Worker-Pubkey": self.identity.public_key,
+            "X-Worker-Signature": self.identity.sign(canonical),
+            "X-Worker-Timestamp": timestamp,
+            "X-Worker-Nonce": nonce,
+        }
+        parts = urlsplit(url)
+        conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(parts.hostname, parts.port, timeout=max(self.timeout, 120.0))
+        try:
+            conn.putrequest("POST", route)
+            for key, value in headers.items():
+                conn.putheader(key, value)
+            conn.endheaders()
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 256), b""):
+                    conn.send(chunk)
+            res = conn.getresponse()
+            res.read()
+            status = res.status
+        except (OSError, http.client.HTTPException) as exc:
+            raise ClientError(f"the result file couldn't be sent: {exc}") from exc
+        finally:
+            conn.close()
+        if status != 200:
+            raise ClientError(f"the result file was refused (status {status})", status=status)
+
+    # ── ranged input + the loopback proxy ───────────────────────────────
+
+    def _resolve_input_url(self, job: dict[str, Any]) -> tuple[str, str]:
+        """(full url, signed path) for a job's input, origin-checked the
+        same way download_input checks it."""
+        url = str(job["input"]["url"])
+        if url.startswith(("http://", "https://")):
+            self._check_origin(url)
+            full = url
+        elif url.startswith("/"):
+            full = self.base_url + url
+        else:
+            full = self.base_url + "/" + url
+        return full, urlsplit(full).path
+
+    def open_input_stream(self, job: dict[str, Any], *, range_header: Optional[str] = None,
+                          method: str = "GET"):
+        """a signed GET of the job's input (a Range header when given),
+        returned as (status, headers, body-file). redirects are refused
+        like everywhere else on this channel: a 3xx comes back as an
+        HTTPError, whose body and headers stand in for the response."""
+        full, path = self._resolve_input_url(job)
+        headers = self.identity.sign_request(method, path, b"")
+        if range_header:
+            headers["Range"] = range_header
+        req = Request(full, headers=headers, method=method)
+        try:
+            res = self._opener.open(req, timeout=max(self.timeout, 120.0))
+            return res.status, res.headers, res
+        except HTTPError as exc:
+            return exc.code, exc.headers, exc
+        except URLError as exc:
+            raise ClientError(f"the server couldn't be reached: {exc.reason}") from exc
+
+    def fetch_range(self, job: dict[str, Any], start: int, end: Optional[int] = None) -> bytes:
+        """the job input's bytes [start, end] (inclusive; to the end when
+        ``end`` is None), via one signed ranged GET."""
+        range_header = f"bytes={start}-" if end is None else f"bytes={start}-{end}"
+        status, _, body = self.open_input_stream(job, range_header=range_header)
+        try:
+            data = body.read()
+        finally:
+            body.close()
+        if status not in (200, 206):
+            raise ClientError(f"the ranged fetch was refused (status {status})", status=status)
+        return data
+
+    @contextmanager
+    def input_proxy(self, job: dict[str, Any]) -> Iterator[str]:
+        """serve the job's input to local tools (ffmpeg / ffprobe) over
+        loopback while the job runs, and only while it runs.
+
+        yields a URL on 127.0.0.1 with an unguessable token path. a GET
+        with a Range header becomes a signed ranged GET against the
+        job's input URL (the server honours ranges); a plain GET
+        streams from offset 0. the proxy binds loopback only, answers
+        nothing without the token, and talks only to the paired server
+        (every forwarded request goes through open_input_stream's
+        origin check)."""
+        client = self
+        token = secrets.token_urlsafe(32)
+        suffix = Path(urlsplit(str(job["input"]["url"])).path).suffix or ""
+        route = f"/{token}/input{suffix}"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):  # quiet
+                pass
+
+            def _serve(self, send_body: bool) -> None:
+                if urlsplit(self.path).path != route:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                try:
+                    status, headers, body = client.open_input_stream(
+                        job, range_header=self.headers.get("Range"),
+                        method="GET" if send_body else "HEAD")
+                except ClientError:
+                    self.send_response(502)
+                    self.end_headers()
+                    return
+                try:
+                    self.send_response(status)
+                    for key in ("Content-Length", "Content-Range", "Accept-Ranges", "Content-Type"):
+                        if headers.get(key) is not None:
+                            self.send_header(key, headers[key])
+                    self.end_headers()
+                    if send_body:
+                        read_chunk = getattr(body, "read1", body.read)
+                        while True:
+                            chunk = read_chunk(1024 * 256)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass            # the tool stopped reading; the job goes on
+                finally:
+                    body.close()
+
+            def do_GET(self):  # noqa: N802
+                self._serve(True)
+
+            def do_HEAD(self):  # noqa: N802
+                self._serve(False)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, name="processync-input-proxy",
+                                  daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}{route}"
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5.0)
 
     def post_fail(self, job_id: str, error: str) -> None:
         status, _ = self.request_json("POST", f"/api/workers/jobs/{job_id}/fail",
