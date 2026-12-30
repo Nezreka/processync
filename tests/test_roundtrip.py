@@ -529,7 +529,7 @@ def test_capabilities_say_which_films_it_reads():
 def test_capabilities_report_fpcalc_and_all_job_types():
     caps = capabilities()
     assert caps["fpcalc"] == (shutil.which("fpcalc") is not None)
-    assert caps["job_types"] == JOB_TYPES == ["analysis", "loudness", "markers", "thumbnails"]
+    assert caps["job_types"] == JOB_TYPES == ["analysis", "loudness", "markers", "thumbnails", "hear"]
 
 
 # ── handler units ───────────────────────────────────────────────────────
@@ -711,7 +711,7 @@ def test_markers_episode_default_uses_the_episode_span_and_flag(monkeypatch):
     assert len(fingerprint_calls) == 2           # head + tail, as before
 
 
-@pytest.mark.skipif(shutil.which("fpcalc"), reason="fpcalc is installed here")
+@pytest.mark.skipif(bool(shutil.which("fpcalc")), reason="fpcalc is installed here")
 @needs_ffmpeg
 def test_markers_chromaprint_without_fpcalc_fails_fast(tmp_path):
     media = _make_mp4(tmp_path / "ep.mp4", seconds=5)

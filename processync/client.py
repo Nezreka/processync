@@ -159,16 +159,18 @@ class ServerClient:
             raise ClientError(f"the heartbeat was refused (status {status})", status=status)
         return body
 
-    def claim_job(self, types: list[str], max_jobs: int = 1) -> Optional[dict[str, Any]]:
-        """POST /api/workers/jobs/claim → a job doc, or None (204: nothing
-        for us right now)."""
+    def claim_jobs(self, types: list[str], max_jobs: int = 1) -> list[dict[str, Any]]:
+        """POST /api/workers/jobs/claim → the job docs: one, several of the
+        short kind, or none (204: nothing for us right now). a server from
+        before that kind always answers with one."""
         status, body = self.request_json("POST", "/api/workers/jobs/claim",
-                                         {"types": list(types), "max": max_jobs})
+                                         {"types": list(types), "max_jobs": max_jobs})
         if status == 204:
-            return None
+            return []
         if status != 200 or not isinstance(body, dict):
             raise ClientError(f"claiming work was refused (status {status})", status=status)
-        return body
+        jobs = body.get("jobs")
+        return [j for j in jobs if isinstance(j, dict)] if isinstance(jobs, list) else [body]
 
     def job_heartbeat(self, job_id: str) -> None:
         status, _ = self.request_json("POST", f"/api/workers/jobs/{job_id}/heartbeat", {})

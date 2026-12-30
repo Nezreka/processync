@@ -3,6 +3,7 @@ core/connect/identity.py construction, the headers must verify against
 the public key, and the identity must persist across loads."""
 
 import hashlib
+import os
 import stat
 
 import pytest
@@ -60,8 +61,8 @@ def test_identity_persists_and_key_file_is_0600(tmp_path):
     first = load_or_create_identity(tmp_path)
     second = load_or_create_identity(tmp_path)
     assert first.lookup_id == second.lookup_id
-    mode = stat.S_IMODE((tmp_path / "worker_key").stat().st_mode)
-    assert mode == 0o600
+    if os.name == "posix":      # windows keeps no such thing
+        assert stat.S_IMODE((tmp_path / "worker_key").stat().st_mode) == 0o600
     assert read_key_file(tmp_path) == first.key
 
 

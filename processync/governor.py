@@ -216,4 +216,10 @@ class LocalGovernor:
         idle = self.idle_seconds()
         if idle is not None and idle < YIELD_IDLE_S:
             return True, "somebody is using the machine"
+        if idle is None and self._cpu_samples:
+            # the watch goes on while a job runs. a film takes longer than the
+            # gap allows, and each one cost another ten minutes of watching
+            now = self._clock_fn()
+            if now - self._cpu_samples[-1][0] > MAX_SAMPLE_GAP_S / 4:
+                self._cpu_samples.append((now, 0.0))
         return False, ""

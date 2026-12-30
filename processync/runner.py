@@ -34,13 +34,21 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-from processync import WORKER_VERSION, analysis_runner, loudness_runner, markers_runner, thumbs_runner
+from processync import (
+    WORKER_VERSION,
+    analysis_runner,
+    hear_runner,
+    loudness_runner,
+    markers_runner,
+    thumbs_runner,
+)
 from processync.client import ClientError, ServerClient
 from processync.governor import LocalGovernor
+from processync.procutil import ProcessTracker
 
 logger = logging.getLogger("processync.runner")
 
-JOB_TYPES = ["analysis", "loudness", "markers", "thumbnails"]
+JOB_TYPES = ["analysis", "loudness", "markers", "thumbnails", "hear"]
 
 # job inputs land in the system temp dir under this prefix; it is what
 # the startup sweep recognises as ours
@@ -203,6 +211,8 @@ class Runner:
         self._fit = False
         self._check_after = 0.0
         self._problem = ""
+        self._spent = dict.fromkeys(JOB_TYPES, 0.0)
+        self._one_at_the_door = threading.Lock()
 
     def stop(self) -> None:
         self._stop.set()
@@ -241,13 +251,33 @@ class Runner:
             self.state.set("broken", self._problem)
             self._sleep(float(self.settings.get("disabled_heartbeat_seconds", 120.0)))
             return False
-        job = self.client.claim_job(JOB_TYPES, max_jobs=1)
-        if job is None:
+        order = self._order()
+        jobs = self.client.claim_jobs(order, max_jobs=hear_runner.at_once(self.settings))
+        if not jobs:
             self.state.set("idle", "nothing to do")
             self._sleep(float(self.settings.get("poll_seconds", 15.0)))
             return False
-        self.run_job(job)
+        began = time.monotonic()
+        self.run_jobs(jobs)
+        self._took(order, str(jobs[0].get("type") or "analysis"), time.monotonic() - began)
         return True
+
+    # the server gives the first kind on the list that has something to do. in
+    # one fixed order a library's worth of songs kept every film waiting for
+    # weeks, so the kind that had the least of this machine's time goes first
+
+    def _order(self) -> list[str]:
+        return sorted(JOB_TYPES, key=lambda kind: self._spent[kind])
+
+    def _took(self, order: list[str], kind: str, seconds: float) -> None:
+        if kind not in self._spent:
+            return
+        before = self._spent[kind]
+        for other in order[:order.index(kind)]:
+            # it was asked for first and there was none. it doesn't save up
+            # turns while it has nothing to do
+            self._spent[other] = max(self._spent[other], before)
+        self._spent[kind] = before + seconds
 
     def _can_work(self) -> bool:
         """one made-up song before the first real one. every real song a
@@ -274,7 +304,31 @@ class Runner:
 
     # ── one job ─────────────────────────────────────────────────────────
 
+    def run_jobs(self, jobs: list[dict[str, Any]]) -> None:
+        """one job, or several short ones side by side. each is its own: one
+        that fails or yields takes none of the others with it"""
+        if len(jobs) == 1:
+            return self.run_job(jobs[0])
+        self.state.set("working", f"{len(jobs)} songs at once", current_job=str(jobs[0].get("job_id")))
+        try:
+            threads = [threading.Thread(target=self._one, args=(job,), name="processync-side", daemon=True)
+                       for job in jobs]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        finally:
+            self.state.set("idle", "", current_job=None)
+
     def run_job(self, job: dict[str, Any]) -> None:
+        self.state.set("working", f"job {job.get('job_id') if isinstance(job, dict) else ''}",
+                       current_job=str(job.get("job_id")) if isinstance(job, dict) else None)
+        try:
+            self._one(job)
+        finally:
+            self.state.set("idle", "", current_job=None)
+
+    def _one(self, job: dict[str, Any]) -> None:
         # a job doc is server output, and server output can be malformed.
         # nothing in here may raise out of the guarded region: a doc with
         # missing fields used to wedge the state at "working" forever,
@@ -286,7 +340,6 @@ class Runner:
             self.state.bump("failed")
             return
         job_id = str(raw_id)
-        self.state.set("working", f"job {job_id}", current_job=job_id)
         try:
             # a doc with no type is an analysis job (the original shape);
             # a type we don't know is refused cleanly, before any input
@@ -319,8 +372,6 @@ class Runner:
             logger.warning("job %s couldn't be carried out: %s", job_id, exc)
             self._report_fail(job_id, f"the job couldn't be carried out: {exc}")
             self.state.bump("failed")
-        finally:
-            self.state.set("idle", "", current_job=None)
 
     def _execute(self, job: dict[str, Any], job_type: str) -> tuple[str, Any]:
         """dispatch one job to its handler, under the lease-renewal +
@@ -329,12 +380,12 @@ class Runner:
         delivery — ("analysis", result, blob) for an analysis job,
         ("payload", result dict) for the rest.
 
-        analysis and loudness pull the whole input to a temp file
-        (audio is small, and both handlers read a local file); markers
+        analysis, loudness and hear pull the whole input to a temp file
+        (audio is small, and these handlers read a local file); markers
         and thumbnails stream it through the loopback input proxy
         instead, so a film is never held on this machine."""
         job_id = str(job["job_id"])
-        if job_type in ("analysis", "loudness"):
+        if job_type in ("analysis", "loudness", "hear"):
             suffix = Path(urlsplit(str(job["input"]["url"])).path).suffix or ".audio"
             with tempfile.NamedTemporaryFile(prefix=TEMP_PREFIX, suffix=suffix,
                                              delete=False) as fh:
@@ -351,6 +402,12 @@ class Runner:
                         result, blob = analysis_runner.analyze_file(str(tmp))
                         return "analysis", result, blob
                     return self._run_with_governor(job, work, analysis_runner.kill_current)
+                if job_type == "hear":
+                    tracker = ProcessTracker()
+                    return self._run_with_governor(
+                        job, lambda cancel: ("hear", hear_runner.run_hear(
+                            job, str(tmp), cancel=cancel, tracker=tracker)),
+                        tracker.kill_all)
                 return self._run_with_governor(
                     job, lambda cancel: ("payload", loudness_runner.run_loudness(
                         job, str(tmp), cancel=cancel)),
@@ -375,6 +432,14 @@ class Runner:
             _, result, blob = delivery
             return self._deliver_result(job_id, result, blob)
         _, payload = delivery
+        if kind == "hear":
+            # they finish together, and the server passes each one on: a queue
+            # here, not one in there
+            with self._one_at_the_door:
+                return self._deliver_payload(job_id, payload)
+        return self._deliver_payload(job_id, payload)
+
+    def _deliver_payload(self, job_id: str, payload: Any) -> bool:
         for attempt in range(RESULT_ATTEMPTS):
             try:
                 self.client.post_result_payload(job_id, payload)

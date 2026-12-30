@@ -15,8 +15,9 @@ class _Client:
     def heartbeat(self, *, capabilities, busy):
         return {"enabled": True}
 
-    def claim_job(self, types, max_jobs=1):
+    def claim_jobs(self, types, max_jobs=1):
         self.claims += 1
+        return []
 
 
 class _Free:

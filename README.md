@@ -18,9 +18,16 @@ machine is idle it takes heavy background work off the server's hands.
   when a job asks for recaps) plus the credits scan of the picture, for
   intro / recap / credits detection;
 - **thumbnails** — the seek-preview sheets (one 320-wide picture every
-  10 seconds, tiled 10×10), uploaded sheet by sheet.
+  10 seconds, tiled 10×10), uploaded sheet by sheet;
+- **Hear fingerprints**: what SoulSync's Hear recognises a playing song
+  by. A song is a second or two of work, so several go side by side (half
+  the cores, 8 at most). They end up in the server's MetaSync.
 
-Analysis and loudness pull the file to a temp file (audio is small).
+Every kind gets its share of this machine's time, so a big music library
+doesn't keep the films waiting. The server keeps handing out work while
+somebody watches something there: taking it over is the point.
+
+Analysis, loudness and Hear pull the file to a temp file (audio is small).
 Markers and thumbnails never hold the file at all: ffmpeg reads it
 through a short-lived loopback proxy the worker runs for that one job,
 which fetches the bytes (range by range, as ffmpeg asks) from the
@@ -34,8 +41,8 @@ for chromaprint anyway fails the job fast rather than quietly
 substituting the other algorithm — fingerprints only ever compare
 against the same algorithm.
 
-The server stays the only brain. A worker claims one job at a time,
-pulls the bytes it needs from the server, does the math, and hands the
+The server stays the only brain. A worker claims one job at a time
+(or a handful of fingerprints), pulls the bytes it needs from the server, does the math, and hands the
 answers back for the server to check and store. Workers **hold
 nothing**: no library paths, no database, no media files left behind —
 a job's temp file is deleted the moment the job ends, however it ends.
@@ -153,6 +160,7 @@ also settable by env var:
 | `cpu_max_percent` | `PROCESSYNC_CPU_MAX_PERCENT` | 35 | busier than this, no new heavy work |
 | `allow_on_battery` | `PROCESSYNC_ALLOW_ON_BATTERY` | false | heavy work on battery |
 | `status_port` | `PROCESSYNC_STATUS_PORT` | 8799 | the status page port (127.0.0.1) |
+| `hear_at_once` | `PROCESSYNC_HEAR_AT_ONCE` | 0 | songs fingerprinted side by side (0 = half the cores) |
 | — | `PROCESSYNC_ANALYSIS_MEMORY_MB` | 2048 | the analysis child's memory cap (0 = off) |
 | — | `PROCESSYNC_FFMPEG` | — | path to ffmpeg, when not on the PATH |
 

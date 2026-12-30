@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "processync"
-version = "0.2.1"
+version = "0.3.0"
 description = "Processync — a companion worker for SoulSync: idle home machines take heavy background jobs (song analysis first) off the server's hands."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -35,6 +35,7 @@ line-length = 120
 # (processync/analysis/PROVENANCE.md); they are parse-checked with
 # py_compile but not restyled to this repo's lint.
 extend-exclude = [
+    "processync/hear/fpv1.py",
     "processync/analysis/features.py",
     "processync/analysis/isolated.py",
     "processync/analysis/acceleration.py",

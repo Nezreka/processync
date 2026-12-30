@@ -44,6 +44,7 @@ DEFAULTS: dict[str, Any] = {
     "disabled_heartbeat_seconds": 120.0,  # ...while the server has us off
     "poll_seconds": 15.0,        # gap between job claims when there is none
     "status_port": 8799,         # the local status page (127.0.0.1 only)
+    "hear_at_once": 0,           # songs fingerprinted side by side; 0: half the cores
 }
 
 _ENV_OVERRIDES = {
@@ -53,6 +54,7 @@ _ENV_OVERRIDES = {
     "PROCESSYNC_ALLOW_UNKNOWN_IDLE": "allow_unknown_idle",
     "PROCESSYNC_ALLOW_ON_BATTERY": "allow_on_battery",
     "PROCESSYNC_STATUS_PORT": "status_port",
+    "PROCESSYNC_HEAR_AT_ONCE": "hear_at_once",
 }
 
 
@@ -92,10 +94,22 @@ class WorkerConfig:
 
     def save(self) -> None:
         self.home.mkdir(parents=True, exist_ok=True)
-        file = self.home / CONFIG_FILE_NAME
-        tmp = file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.values, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        tmp.replace(file)
+        _put(self.home / CONFIG_FILE_NAME, json.dumps(self.values, indent=2, sort_keys=True) + "\n")
+
+
+def _put(file: Path, text: str) -> None:
+    """whole or not at all. windows won't replace a file while somebody reads
+    it, and the running worker reads the pause every few seconds"""
+    tmp = file.with_suffix(".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    for wait in (0.01, 0.05, 0.1, 0.25, 0.5, None):
+        try:
+            tmp.replace(file)
+            return
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
 
 
 def load_config(home: Optional[Path] = None) -> WorkerConfig:
@@ -126,13 +140,15 @@ def load_config(home: Optional[Path] = None) -> WorkerConfig:
 
 def read_pause(home: Path) -> Optional[dict[str, Any]]:
     file = home / PAUSE_FILE_NAME
-    if not file.exists():
-        return None
-    try:
-        state = json.loads(file.read_text(encoding="utf-8"))
-        return state if isinstance(state, dict) else None
-    except (OSError, ValueError):
-        return None
+    for _ in range(20):
+        try:
+            state = json.loads(file.read_text(encoding="utf-8"))
+            return state if isinstance(state, dict) else None
+        except PermissionError:
+            time.sleep(0.01)    # windows, and it's being replaced right now
+        except (OSError, ValueError):
+            return None
+    return None
 
 
 def is_paused(home: Path, now: Optional[float] = None) -> bool:
@@ -157,10 +173,7 @@ def set_pause(home: Path, *, hours: Optional[float] = None, indefinite: bool = F
     # write can be read half-finished by the running worker, and a torn
     # read parses as "not paused" — the failure would land on the owner,
     # whose pause is supposed to outrank everything.
-    file = home / PAUSE_FILE_NAME
-    tmp = file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(file)
+    _put(home / PAUSE_FILE_NAME, json.dumps(state, indent=2) + "\n")
     return state
 
 

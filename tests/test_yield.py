@@ -35,8 +35,8 @@ def song(tmp_path):
 
 
 def test_kill_current_yields_and_recovers(song):
-    # a cold child, so the kill lands while it is still starting its song
-    # (a warm child can finish a plain sine faster than the sleep below)
+    # a cold child, stopped as soon as it's there: a fast machine is done
+    # with a plain sine within a second
     isolated.shutdown()
     box: dict = {}
 
@@ -49,7 +49,10 @@ def test_kill_current_yields_and_recovers(song):
 
     thread = threading.Thread(target=work)
     thread.start()
-    time.sleep(1.0)
+    give_up = time.monotonic() + 30
+    while not (isolated._CHILD and isolated._CHILD.alive()) and time.monotonic() < give_up:
+        time.sleep(0.005)
+    time.sleep(0.05)
     analysis_runner.kill_current()
     thread.join(timeout=30)
     assert not thread.is_alive()
