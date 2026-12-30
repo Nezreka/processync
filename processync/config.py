@@ -40,6 +40,7 @@ DEFAULTS: dict[str, Any] = {
                                   # opt-in (for deliberately headless boxes)
                                   # lets a single quiet CPU reading open the gate
     "allow_on_battery": False,   # heavy work on battery power
+    "keep_awake": True,          # no automatic sleep while there's work
     "heartbeat_seconds": 30.0,   # check-in cadence while enabled
     "disabled_heartbeat_seconds": 120.0,  # ...while the server has us off
     "poll_seconds": 15.0,        # gap between job claims when there is none
@@ -53,6 +54,7 @@ _ENV_OVERRIDES = {
     "PROCESSYNC_CPU_MAX_PERCENT": "cpu_max_percent",
     "PROCESSYNC_ALLOW_UNKNOWN_IDLE": "allow_unknown_idle",
     "PROCESSYNC_ALLOW_ON_BATTERY": "allow_on_battery",
+    "PROCESSYNC_KEEP_AWAKE": "keep_awake",
     "PROCESSYNC_STATUS_PORT": "status_port",
     "PROCESSYNC_HEAR_AT_ONCE": "hear_at_once",
 }

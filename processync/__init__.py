@@ -6,5 +6,5 @@ hands. The server stays the only brain; a worker is extra CPU/GPU and
 holds nothing.
 """
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 WORKER_VERSION = __version__

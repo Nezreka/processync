@@ -22,6 +22,7 @@ import time
 from typing import Optional
 
 from processync import config as config_mod
+from processync.awake import KeepAwake
 from processync.client import ClientError, ServerClient
 from processync.governor import LocalGovernor
 from processync.identity import load_identity, load_or_create_identity
@@ -95,12 +96,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if not args.no_status_page:
         from processync import statuspage
         statuspage.serve(home, state, identity, cfg.server_url, int(cfg.get("status_port")))
-    runner = Runner(client, governor, cfg.values, state)
+    runner = Runner(client, governor, cfg.values, state, KeepAwake(bool(cfg.get("keep_awake"))))
     print(f"processync running — worker {identity.fingerprint} for {cfg.server_url}")
     try:
         runner.run_forever()
     except KeyboardInterrupt:
         runner.stop()
+    finally:
+        runner.awake.let_go()
     return 0
 
 

@@ -367,3 +367,24 @@ def test_status_does_not_mint_an_identity(tmp_path, monkeypatch, capsys):
     assert cli.main(["status"]) == 0
     assert "none yet" in capsys.readouterr().out
     assert not (home / "worker_key").exists()
+
+
+def test_a_server_that_was_away_for_a_moment_is_asked_again_soon(monkeypatch):
+    """it restarts for an update, or this machine just woke up: that's over in a moment"""
+    from processync.client import ClientError
+    from processync.runner import Runner
+    runner = Runner(None, None, {})
+    slept, rounds = [], iter([False] * 8 + [True, False, None])
+
+    def once():
+        ok = next(rounds)
+        if ok is None:
+            runner.stop()
+        if not ok:
+            raise ClientError("the server couldn't be reached: timed out")
+
+    monkeypatch.setattr(runner, "run_once", once)
+    monkeypatch.setattr(runner, "_sleep", slept.append)
+    runner.run_forever()
+    assert slept[:5] == [10, 20, 40, 80, 120] and slept[7] == 120
+    assert slept[8] == 10       # it answered in between

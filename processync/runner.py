@@ -42,6 +42,7 @@ from processync import (
     markers_runner,
     thumbs_runner,
 )
+from processync.awake import KeepAwake
 from processync.client import ClientError, ServerClient
 from processync.governor import LocalGovernor
 from processync.procutil import ProcessTracker
@@ -65,6 +66,9 @@ RESULT_ATTEMPTS = 3
 # a machine that can't do the work asks for none, and tries itself again
 # after this long
 CHECK_AGAIN_S = 3600.0
+
+# nothing to do for this long: the machine may sleep again
+NOTHING_FOR_S = 600.0
 
 
 # a thumbnails job's sheets live in a temp *directory* under this
@@ -202,11 +206,14 @@ class WorkerState:
 
 class Runner:
     def __init__(self, client: ServerClient, governor: LocalGovernor,
-                 settings: dict[str, Any], state: Optional[WorkerState] = None):
+                 settings: dict[str, Any], state: Optional[WorkerState] = None,
+                 awake: Optional[KeepAwake] = None):
         self.client = client
         self.governor = governor
         self.settings = settings
         self.state = state or WorkerState()
+        self.awake = awake or KeepAwake(False)
+        self._nothing_since: Optional[float] = None
         self._stop = threading.Event()
         self._fit = False
         self._check_after = 0.0
@@ -223,13 +230,19 @@ class Runner:
         swept = sweep_stale_temps()
         if swept:
             logger.info("swept %d leftover job temp file(s) from an earlier run", swept)
+        failed = 0
         while not self._stop.is_set():
             try:
                 self.run_once()
+                failed = 0
             except ClientError as exc:
                 self.state.set("waiting", f"server: {exc}")
                 logger.warning("server round failed: %s", exc)
-                self._sleep(float(self.settings.get("disabled_heartbeat_seconds", 120.0)))
+                self._stay_up(False)
+                # a hiccup is over in a moment, a server that's off isn't
+                longest = float(self.settings.get("disabled_heartbeat_seconds", 120.0))
+                self._sleep(min(longest, 10.0 * 2 ** min(failed, 6)))
+                failed += 1
             except Exception:  # noqa: BLE001 - the loop outlives any one round
                 logger.exception("a worker round failed")
                 self._sleep(30.0)
@@ -240,27 +253,49 @@ class Runner:
         self.state.enabled = bool(beat.get("enabled"))
         if not self.state.enabled:
             self.state.set("off", "paired, but not toggled on at the server")
+            self.awake.let_go()
             self._sleep(float(self.settings.get("disabled_heartbeat_seconds", 120.0)))
             return False
         ok, why = self.governor.can_start_heavy()
         if not ok:
             self.state.set("paused" if why.startswith("paused") else "idle", why)
+            if why.startswith(("paused", "on battery")):
+                self.awake.let_go()
+            else:
+                self._stay_up(self._nothing_since is None)
             self._sleep(float(self.settings.get("poll_seconds", 15.0)))
             return False
         if not self._can_work():
             self.state.set("broken", self._problem)
+            self.awake.let_go()
             self._sleep(float(self.settings.get("disabled_heartbeat_seconds", 120.0)))
             return False
         order = self._order()
         jobs = self.client.claim_jobs(order, max_jobs=hear_runner.at_once(self.settings))
         if not jobs:
             self.state.set("idle", "nothing to do")
+            self._stay_up(False)
             self._sleep(float(self.settings.get("poll_seconds", 15.0)))
             return False
+        self._stay_up(True)
         began = time.monotonic()
         self.run_jobs(jobs)
         self._took(order, str(jobs[0].get("type") or "analysis"), time.monotonic() - began)
         return True
+
+    def _stay_up(self, work: bool) -> None:
+        """``work``: there is some, or nobody has asked yet. a server that had
+        nothing a moment ago may have something in a minute, so the machine is
+        only let go after a while of nothing"""
+        now = time.monotonic()
+        if work:
+            self._nothing_since = None
+        elif self._nothing_since is None:
+            self._nothing_since = now
+        if self._nothing_since is None or now - self._nothing_since < NOTHING_FOR_S:
+            self.awake.hold()
+        else:
+            self.awake.let_go()
 
     # the server gives the first kind on the list that has something to do. in
     # one fixed order a library's worth of songs kept every film waiting for

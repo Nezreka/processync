@@ -160,6 +160,7 @@ also settable by env var:
 | `cpu_max_percent` | `PROCESSYNC_CPU_MAX_PERCENT` | 35 | busier than this, no new heavy work |
 | `allow_unknown_idle` | `PROCESSYNC_ALLOW_UNKNOWN_IDLE` | false | for a computer nobody sits at: start as soon as the CPU is quiet, with no ten minutes of watching first |
 | `allow_on_battery` | `PROCESSYNC_ALLOW_ON_BATTERY` | false | heavy work on battery |
+| `keep_awake` | `PROCESSYNC_KEEP_AWAKE` | true | no automatic sleep while there's work |
 | `status_port` | `PROCESSYNC_STATUS_PORT` | 8799 | the status page port (127.0.0.1) |
 | `hear_at_once` | `PROCESSYNC_HEAR_AT_ONCE` | 0 | songs fingerprinted side by side (0 = half the cores) |
 | — | `PROCESSYNC_ANALYSIS_MEMORY_MB` | 2048 | the analysis child's memory cap (0 = off) |
@@ -169,8 +170,12 @@ Most Linux desktops can't say how long nobody touched them. There
 Processync watches the CPU for `idle_minutes` instead, its own work left
 out, before it starts.
 
-A computer that goes to sleep does no work. If this one is there for
-Processync, switch automatic sleep off in its power settings.
+A computer that goes to sleep does no work, so while there's some,
+Processync asks it not to: on Windows, macOS, KDE and GNOME. The screen
+still turns off, putting it to sleep by hand still works, and on battery,
+paused or with nothing to do it sleeps as always. `PROCESSYNC_KEEP_AWAKE=0`
+leaves that to the computer. On any other desktop switch automatic sleep
+off in the power settings.
 
 ## How it works
 
