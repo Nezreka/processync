@@ -191,3 +191,42 @@ def test_yield_on_fresh_activity_only(tmp_path):
 def test_yield_when_unplugged_mid_job(tmp_path):
     yield_now, why = _governor(tmp_path, battery=True).should_yield()
     assert yield_now and "battery" in why
+
+
+def _at_work(tmp_path):
+    """a machine that was watched quiet for ten minutes and has begun"""
+    clock, cpu = _Clock(), {"value": 5.0}
+    gov = _unknown_idle_governor(tmp_path, clock, lambda: cpu["value"])
+
+    def look(seconds, value):
+        """a look every 15 seconds, the way it waits for work. the last answer"""
+        ok, cpu["value"] = False, value
+        for _ in range(int(seconds / 15)):
+            clock.now += 15
+            ok, _why = gov.can_start_heavy()
+        return ok
+
+    assert look(630, 5.0)
+    return look
+
+
+def test_a_busy_moment_at_work_costs_two_minutes(tmp_path):
+    look = _at_work(tmp_path)
+    assert not look(30, 90.0)
+    assert not look(105, 5.0)
+    assert look(30, 5.0)
+    # and the next one the same
+    assert not look(15, 90.0)
+    assert look(135, 5.0)
+    assert not look(15, 90.0)
+    assert look(135, 5.0)
+    # four within ten minutes is somebody
+    assert not look(15, 90.0)
+    assert not look(135, 5.0)
+
+
+def test_somebody_who_sits_down_costs_the_whole_window(tmp_path):
+    look = _at_work(tmp_path)
+    assert not look(120, 90.0)
+    assert not look(570, 5.0)
+    assert look(60, 5.0)

@@ -48,6 +48,12 @@ MAX_SAMPLE_GAP_S = 120.0
 # moment isn't a person, so it's looked at for five seconds before it counts
 SECOND_LOOKS = 20
 
+# an update that ran for a moment isn't somebody sitting down either. a machine
+# that was at work goes on after this much quiet, not after ten minutes
+A_MOMENT_S = 60.0
+MOST_MOMENTS = 3    # more than that within the window is somebody after all
+QUIET_AGAIN_S = 120.0
+
 
 def _idle_windows() -> Optional[float]:
     import ctypes
@@ -157,6 +163,8 @@ class LocalGovernor:
         self._battery_fn = battery_fn
         self._clock_fn = clock_fn
         self._idle_cache: tuple[float, Optional[float]] = (0.0, None)
+        # the cpu was watched quiet for the whole window, and nobody came since
+        self._at_work = False
         # (clock, cpu%) readings, kept for the unknown-idle path: the
         # gate there is earned by watching, so the watching is recorded
         self._cpu_samples: list[tuple[float, float]] = []
@@ -212,8 +220,9 @@ class LocalGovernor:
 
     def _watched_quiet_cpu(self, needed: float, cpu_cap: float) -> tuple[bool, str]:
         """the unknown-idle gate: sample the CPU now, and open only when
-        the samples on record cover the whole idle window — no gaps, and
-        nothing over the cap anywhere in it."""
+        the samples on record cover the whole idle window, with no gaps and
+        nothing over the cap anywhere in it. once open, a busy moment costs
+        two quiet minutes and a longer one the whole window again"""
         now = self._clock_fn()
         self._cpu_samples.append((now, self._cpu(cpu_cap)))
         window_start = now - needed
@@ -226,17 +235,31 @@ class LocalGovernor:
         watched = (f"idle time can't be read on this system, and the cpu hasn't "
                    f"been watched quiet for a full {needed / 60.0:.0f} minutes yet")
         if not older:
+            self._at_work = False
             return False, watched
         previous = window_start
+        busy: list[list[float]] = []    # [from, to, cpu]
+        quiet = True
         for at, cpu in self._cpu_samples:
             if at - previous > MAX_SAMPLE_GAP_S:
+                self._at_work = False
                 return False, watched
             if at > window_start and cpu > cpu_cap:
-                return False, (f"the cpu was busy ({cpu:.0f}%) while being watched "
-                               f"for idle, and idle time can't be read on this system")
+                if quiet or not busy:
+                    busy.append([at, at, cpu])
+                busy[-1][1:] = [at, cpu]
+            quiet = cpu <= cpu_cap
             previous = max(previous, at)
         if now - previous > MAX_SAMPLE_GAP_S:
+            self._at_work = False
             return False, watched
+        if busy:
+            if len(busy) > MOST_MOMENTS or any(to - since > A_MOMENT_S for since, to, _cpu in busy):
+                self._at_work = False
+            if not self._at_work or now - busy[-1][1] < QUIET_AGAIN_S:
+                return False, (f"the cpu was busy ({busy[-1][2]:.0f}%) while being watched "
+                               f"for idle, and idle time can't be read on this system")
+        self._at_work = True
         return True, "idle (unreadable here; the cpu was watched quiet instead)"
 
     def should_yield(self) -> tuple[bool, str]:
