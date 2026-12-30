@@ -1,8 +1,15 @@
 """the local governor's rules, with faked probes: owner pause wins,
 then the person at the machine, then the battery, then the CPU."""
 
+import statistics
+import subprocess
+import sys
+import time
+
+import psutil
+
 from processync import config as config_mod
-from processync.governor import LocalGovernor
+from processync.governor import LocalGovernor, system_cpu_percent
 
 
 def _governor(tmp_path, *, idle=3600.0, cpu=5.0, battery=False, **settings):
@@ -82,6 +89,54 @@ def test_unknown_idle_cpu_spike_in_the_window_closes_it(tmp_path):
         cpu["value"] = 90.0 if minute == 5 else 5.0  # one busy minute
         ok, why = gov.can_start_heavy()
     assert not ok and "busy" in why
+
+
+def test_a_moment_of_cpu_does_not_cost_ten_minutes(tmp_path):
+    # a song every eight seconds means a reading every eight seconds, and one
+    # quarter of a second over the cap closed the gate for the whole window
+    clock = _Clock()
+    readings: list[float] = []
+    gov = _unknown_idle_governor(tmp_path, clock, lambda: readings.pop(0) if readings else 5.0)
+    for minute in range(11):
+        clock.now = minute * 60.0
+        ok, _ = gov.can_start_heavy()
+    assert ok
+    readings[:] = [90.0, 80.0, 70.0]     # under a second of it
+    clock.now += 8.0
+    assert gov.can_start_heavy()[0]
+    readings[:] = [90.0] * 40            # a game
+    clock.now += 8.0
+    ok, why = gov.can_start_heavy()
+    assert not ok and "busy" in why
+    readings.clear()
+    clock.now += 60.0
+    assert not gov.can_start_heavy()[0]  # and that one is waited out
+
+
+def test_a_moment_of_cpu_is_looked_at_twice_everywhere(tmp_path):
+    for settings in ({"idle": 3600.0}, {"idle": None, "allow_unknown_idle": True}):
+        readings = [90.0]
+        gov = _governor(tmp_path, **settings)
+        gov._cpu_fn = lambda: readings.pop(0) if readings else 5.0
+        assert gov.can_start_heavy()[0]
+
+
+def test_our_own_work_is_not_somebody_using_the_machine():
+    # a child that keeps every core busy, like the end of a song's analysis
+    code = "import time\nend = time.time() + 20\nwhile time.time() < end: pass"
+    cores = psutil.cpu_count() or 1
+    before = statistics.median(system_cpu_percent() for _ in range(3))
+    children = [subprocess.Popen([sys.executable, "-c", code]) for _ in range(min(cores, 4))]
+    try:
+        time.sleep(1.0)
+        everything = psutil.cpu_percent(interval=0.5)
+        others = statistics.median(system_cpu_percent() for _ in range(5))
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()
+    share = len(children) / cores * 100.0
+    assert others < max(before, everything - share) + share / 2
 
 
 def test_unknown_idle_gap_in_the_watching_closes_it(tmp_path):

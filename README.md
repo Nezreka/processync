@@ -158,11 +158,19 @@ also settable by env var:
 | `server_url` | `PROCESSYNC_SERVER` | — | set by pairing |
 | `idle_minutes` | `PROCESSYNC_IDLE_MINUTES` | 10 | untouched this long before heavy work |
 | `cpu_max_percent` | `PROCESSYNC_CPU_MAX_PERCENT` | 35 | busier than this, no new heavy work |
+| `allow_unknown_idle` | `PROCESSYNC_ALLOW_UNKNOWN_IDLE` | false | for a computer nobody sits at: start as soon as the CPU is quiet |
 | `allow_on_battery` | `PROCESSYNC_ALLOW_ON_BATTERY` | false | heavy work on battery |
 | `status_port` | `PROCESSYNC_STATUS_PORT` | 8799 | the status page port (127.0.0.1) |
 | `hear_at_once` | `PROCESSYNC_HEAR_AT_ONCE` | 0 | songs fingerprinted side by side (0 = half the cores) |
 | — | `PROCESSYNC_ANALYSIS_MEMORY_MB` | 2048 | the analysis child's memory cap (0 = off) |
 | — | `PROCESSYNC_FFMPEG` | — | path to ffmpeg, when not on the PATH |
+
+Most Linux desktops can't say how long nobody touched them. There
+Processync watches the CPU for `idle_minutes` instead, its own work left
+out, before it starts.
+
+A computer that goes to sleep does no work. If this one is there for
+Processync, switch automatic sleep off in its power settings.
 
 ## How it works
 

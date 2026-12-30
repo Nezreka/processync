@@ -24,7 +24,9 @@ killed on a guess.
 
 from __future__ import annotations
 
+import os
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -41,6 +43,10 @@ YIELD_IDLE_S = 30.0
 # if they cover the window without a gap bigger than this — a process
 # that slept or stalled for ten minutes did not watch anything
 MAX_SAMPLE_GAP_S = 120.0
+
+# a busy reading is a quarter of a second. something that wakes up for a
+# moment isn't a person, so it's looked at for five seconds before it counts
+SECOND_LOOKS = 20
 
 
 def _idle_windows() -> Optional[float]:
@@ -97,10 +103,31 @@ def system_idle_seconds() -> Optional[float]:
         return None
 
 
+def _own_cpu_seconds(psutil) -> float:
+    """what this program and everything it started has used so far"""
+    me = psutil.Process(os.getpid())
+    spent = 0.0
+    for process in [me, *me.children(recursive=True)]:
+        try:
+            times = process.cpu_times()
+        except psutil.Error:    # ended just now
+            continue
+        # the ones that ended are in their parent's children_*
+        spent += times.user + times.system + times.children_user + times.children_system
+    return spent
+
+
 def system_cpu_percent() -> float:
+    """how busy the rest of the machine is. our own work doesn't count: the
+    end of one song read as somebody using the computer, and the next one
+    waited ten minutes"""
     try:
         import psutil
-        return float(psutil.cpu_percent(interval=0.25))
+        own, began = _own_cpu_seconds(psutil), time.monotonic()
+        everything = float(psutil.cpu_percent(interval=0.25))
+        took = max(time.monotonic() - began, 0.001)
+        ours = max(0.0, _own_cpu_seconds(psutil) - own) / took / (psutil.cpu_count() or 1) * 100.0
+        return max(0.0, everything - ours)
     except Exception:  # noqa: BLE001 - no psutil: call the machine quiet
         return 0.0
 
@@ -148,6 +175,12 @@ class LocalGovernor:
     def on_battery(self) -> bool:
         return self._battery_fn()
 
+    def _cpu(self, cap: float) -> float:
+        cpu = self._cpu_fn()
+        if cpu > cap:
+            cpu = statistics.median([cpu, *(self._cpu_fn() for _ in range(SECOND_LOOKS))])
+        return cpu
+
     # ── decisions ───────────────────────────────────────────────────────
 
     def can_start_heavy(self) -> tuple[bool, str]:
@@ -162,7 +195,7 @@ class LocalGovernor:
         if idle is not None:
             if idle < needed:
                 return False, f"the machine was used {idle:.0f}s ago"
-            cpu = self._cpu_fn()
+            cpu = self._cpu(cpu_cap)
             if cpu > cpu_cap:
                 return False, f"the machine is busy (cpu {cpu:.0f}%)"
             return True, "idle"
@@ -171,7 +204,7 @@ class LocalGovernor:
         # deliberately headless box; otherwise the quiet has to be
         # watched for the whole idle window first.
         if self.settings.get("allow_unknown_idle", False):
-            cpu = self._cpu_fn()
+            cpu = self._cpu(cpu_cap)
             if cpu > cpu_cap:
                 return False, f"the machine is busy (cpu {cpu:.0f}%)"
             return True, "idle unknown; the owner opted in, and the cpu is quiet"
@@ -182,7 +215,7 @@ class LocalGovernor:
         the samples on record cover the whole idle window — no gaps, and
         nothing over the cap anywhere in it."""
         now = self._clock_fn()
-        self._cpu_samples.append((now, self._cpu_fn()))
+        self._cpu_samples.append((now, self._cpu(cpu_cap)))
         window_start = now - needed
         # drop history the window has moved past, but keep the newest
         # sample at or before the window's start: it is the proof that

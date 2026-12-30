@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "processync"
-version = "0.3.0"
+version = "0.3.1"
 description = "Processync — a companion worker for SoulSync: idle home machines take heavy background jobs (song analysis first) off the server's hands."
 readme = "README.md"
 requires-python = ">=3.11"
